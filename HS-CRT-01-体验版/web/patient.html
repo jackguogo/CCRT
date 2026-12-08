@@ -42,7 +42,7 @@ const tabbar = () => `<nav class="h5-tabs">${TABS.map(([h, k, n]) =>
 function pad(inner) {
   document.getElementById("app").innerHTML = `<div class="h5">
     <div class="h5-top pbar">
-      ${SHELL.back ? `<button class="back" onclick="location.hash='${SHELL.back}'">‹</button>` : ""}
+      ${SHELL.back ? `<button class="back" onclick="goBack()">‹</button>` : ""}
       <div class="hd">
         <span class="ttl" id="ptitle">${esc(SHELL.title)}</span>
         <span class="sub" id="psub"></span>
@@ -140,73 +140,196 @@ function loginView(msg = "") {
   });
 }
 
-/* ---------- 首页：今日任务（P2） ---------- */
+/* ---------- 首页：训练任务（P2） ---------- */
+/* DSM-5 六域固定顺序：分组只显示当前方案里实际有的域 */
+const DOMAIN_ORDER = ["复合性注意", "执行能力", "学习与记忆", "语言", "视结构-知觉能力", "社会认知"];
 async function tasksView() {
-  SHELL.title = "今日任务"; SHELL.tab = "tasks"; SHELL.back = "";
+  SHELL.title = "训练任务"; SHELL.tab = "tasks"; SHELL.back = "";
   const r = await API.get("/my/tasks");
-  const plans = r.planItems || [];
-  const today = new Date().toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "long" });
-  /* 任务不按天分配：按方案频次给出本周进度，达标后提示但不禁用训练 */
-  const wk = r.week || { done: 0, target: 0 };
-  const quota = wk.target ? `本周 ${wk.done}/${wk.target} 次` : "";
-  const reached = wk.target > 0 && wk.done >= wk.target;
+  const plans = r.plans || [];
+  /* 任务页只放「当前进行中」的方案：历史方案不进任务页（要看历史去「记录」页），
+     因此也不再需要左右滑动切换 */
+  const cur = plans.find(p => p.active) || null;
+  /* 不再给「本周待办」：达标标准（每周几次算达标）对患者不好判断，
+     任务页只保留方案进度 + 本次要做的项目 */
 
-  const row = (code, title, meta, action, hash, primary) => `<div class="pcard ptask">
-    <span class="ic">${hsIcon(code)}</span>
-    <div class="tx"><b>${title}</b><div class="muted">${meta}</div></div>
-    <button class="pbtn ${primary ? "primary " : ""}sm" onclick="location.hash='${hash}'">${action}</button>
+  const groupsOf = (items) => {
+    const gs = DOMAIN_ORDER.map(d => ({ d, items: items.filter(x => x.domain === d) })).filter(g => g.items.length);
+    const rest = items.filter(x => DOMAIN_ORDER.indexOf(x.domain) < 0);
+    if (rest.length) gs.push({ d: "其他训练", items: rest });
+    return gs;
+  };
+  /* 没有进行中方案时的空态：缩略插图 + 一句说明（历史方案不在这里展示） */
+  const emptyCard = `<div class="pcard pnone">
+    <svg class="pnone-ico" viewBox="0 0 132 104" fill="none" aria-hidden="true">
+      <circle class="s2" cx="66" cy="55" r="45"/>
+      <rect class="s1" x="41" y="29" width="50" height="57" rx="10"/>
+      <rect class="s6" x="56" y="21" width="20" height="13" rx="5"/>
+      <path class="s3" d="M53 49h26M53 61h26M53 73h15"/>
+      <circle class="s4" cx="94" cy="78" r="11.5"/>
+      <path class="s5" d="M94 73v10M89 78h10"/>
+    </svg>
+    <b>暂无训练任务</b>
+    <p>医生安排训练后，会显示在这里</p>
   </div>`;
 
-  pad(`
-    <div class="pcard" style="display:flex;align-items:center;gap:12px;background:linear-gradient(120deg,#e9f8f5,#f7fbfa);border-color:#d5ece6">
-      <div class="avatar">${esc(ME.name[0])}</div>
-      <div style="flex:1;min-width:0">
-        <div style="font-size:16px;font-weight:600">${esc(ME.name)}</div>
-        <div class="muted">${today}${quota ? " · " + quota : ""}</div>
+  const pct = cur ? Math.min(100, Math.round(cur.weekNo / (cur.weeks || 12) * 100)) : 0;
+  const gs = groupsOf(cur && cur.items ? cur.items : []);
+  const body = pad(cur ? `
+    <div class="pcard ptrain">
+      <div class="ptr">
+        <span class="ptk">训练任务</span>
+        <span class="ptv"><b class="num">第 ${cur.weekNo} 周</b><i> / 共 ${cur.weeks} 周</i></span>
       </div>
+      <div class="ptbar"><span style="width:${pct}%"></span></div>
+      <div class="ptr"><span class="ptk">每周频次</span><span class="ptv">${cur.freq} 次/周</span></div>
+      <div class="ptr"><span class="ptk">单次时长</span><span class="ptv">${cur.minutes} 分钟</span></div>
     </div>
 
-    ${reached ? `<div class="pcard" style="display:flex;align-items:center;gap:9px;padding:11px 14px;background:var(--c-primary-soft);border-color:transparent">
-      <span style="display:inline-flex;color:var(--c-primary-active)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.4l2.6 2.6L16 9.6"/></svg></span>
-      <span style="font-size:13px;color:var(--c-primary-active);line-height:1.5">本周训练已完成 ${wk.done}/${wk.target} 次，可继续巩固</span>
-    </div>` : ""}
-
-    <div class="psec"><span class="si">${hsIcon("CA-01")}</span>训练任务 <span class="cnt">${plans.length ? plans.length + " 项 · 医生方案" : "暂无"}</span></div>
-    ${plans.length ? plans.map(t => row(t.program, esc(t.program) + " " + esc(t.name), "第 " + t.level + " 关 · " + esc(t.desc || ""), "开始", `#/train/${t.planId}/${t.program}`, true)).join("")
-      : `<div class="pcard" style="text-align:center;padding:18px;color:var(--c-text-3);font-size:13px">暂无训练方案，请等待医生安排</div>`}
-
-    <div class="psec"><span class="si">${hsIcon("LM-02")}</span>我的记录</div>
-    ${row("MoCA", "训练记录", "查看完成情况与本周进度", "查看", "#/records")}
-  `);
-  setPad("今日任务");
+    <div class="pcard ptlist">
+      ${gs.map(g => `<div class="psec pdom"><span class="si">${hsIcon(g.d)}</span>${g.d}<span class="cnt">${g.items.length} 项</span></div>
+        ${g.items.map(t => `<div class="pti">
+          <span class="ic">${hsIcon(t.program)}</span>
+          <div class="tx"><b>${esc(t.name)}</b><div class="muted">第 ${t.level} 关${t.desc ? " · " + esc(t.desc) : ""}</div></div>
+          <button class="pbtn primary sm" onclick="location.hash='#/train/${t.planId}/${t.program}'">开始</button>
+        </div>`).join("")}`).join("")}
+      ${!gs.length ? `<div class="muted" style="text-align:center;padding:10px 0">该方案里暂无可执行的训练项目</div>` : ""}
+    </div>`
+    : emptyCard);
+  setPad("训练任务");
 }
 
 /* ---------- 我的（H5 第三页签） ---------- */
+/* 我的只放账号相关：个人信息 / 修改密码 / 退出登录；训练记录在「记录」页 */
 async function meView() {
   SHELL.title = "我的"; SHELL.tab = "me"; SHELL.back = "";
   const age = ME.birth ? Math.floor((Date.now() - new Date(ME.birth)) / 31557600000) : "";
+  const infoRows = [["性别", ME.sex || "—"], ["年龄", age ? age + " 岁" : "—"], ["教育程度", ME.edu || "—"],
+    ["科室", ME.dept || "—"], ["联系人", ME.guardian || "—"],
+    ["手机号", ME.phone ? ME.phone.slice(0, 3) + "****" + ME.phone.slice(-4) : "—"]];
   pad(`
-    <div class="pcard" style="display:flex;align-items:center;gap:12px">
-      <div class="avatar">${esc(ME.name[0])}</div>
-      <div style="flex:1;min-width:0">
-        <div style="font-size:17px;font-weight:600">${esc(ME.name)}</div>
-        <div class="muted">任务账号 ${esc(ME.acct || ME.no)}</div>
-      </div>
-      ${ME.isFamily ? `<span style="font-size:11.5px;padding:2px 9px;border-radius:99px;background:var(--c-info-soft);color:var(--c-info);flex-shrink:0">家属代操作</span>` : ""}
-    </div>
-    ${ME.isFamily ? `<div class="muted" style="margin:-6px 0 10px;font-size:12px">当前由 ${esc(ME.operator)} 代为操作</div>` : ""}
-    <div class="pcard" style="padding:4px 14px">
-      ${[["性别", ME.sex || "—"], ["年龄", age ? age + " 岁" : "—"], ["教育程度", ME.edu || "—"], ["科室", ME.dept || "—"], ["联系人", ME.guardian || "—"]]
-        .map(([k, v]) => `<div style="display:flex;justify-content:space-between;padding:11px 0;border-bottom:1px solid var(--c-line);font-size:14px">
-          <span style="color:var(--c-text-3)">${k}</span><span>${esc(String(v))}</span></div>`).join("")}
-      <div style="display:flex;justify-content:space-between;align-items:center;padding:11px 0;font-size:14px">
-        <span style="color:var(--c-text-3)">手机号</span>
-        <span>${ME.phone ? esc(ME.phone.slice(0, 3) + "****" + ME.phone.slice(-4)) : "—"}</span>
+    <div class="pcard pme">
+      <div class="pme-hd">
+        <div class="avatar">${esc(ME.name[0])}</div>
+        <div style="flex:1;min-width:0">
+          <div style="font-size:17px;font-weight:600">${esc(ME.name)}</div>
+          <div class="muted">任务账号 ${esc(ME.acct || ME.no)}${ME.isFamily ? " · 由 " + esc(ME.operator) + " 代为操作" : ""}</div>
+        </div>
+        ${ME.isFamily ? `<span class="pme-fam">家属代操作</span>` : ""}
+        <button class="pme-edit" onclick="openPwd()" aria-label="修改密码" title="修改密码">${hsIcon("UI-EDIT")}</button>
       </div>
     </div>
-    <button class="pbtn xl" onclick="logout()" style="color:var(--c-danger);border-color:#f0cfcc">退出登录</button>
+
+    <div class="pcard pme-info">
+      ${infoRows.map(([k, v]) => `<div class="me-info-r">
+        <span class="k">${k}</span><span class="v">${esc(String(v))}</span></div>`).join("")}
+    </div>
+
+    <div class="me-out">
+      <button class="pbtn out" onclick="askLogout()">退出登录</button>
+    </div>
   `);
   setPad("我的");
+}
+/* 修改密码：原密码 + 新密码（6–16 位字母或数字）+ 确认 */
+function openPwd() {
+  if ($("#pwdMask")) return;
+  const mask = document.createElement("div");
+  mask.id = "pwdMask"; mask.className = "pwd-mask";
+  mask.innerHTML = `<div class="pwd-box">
+    <div class="pwd-t">修改密码</div>
+    <div class="pwd-sub">任务账号 ${esc(ME.acct || ME.no)}</div>
+    <input id="pwdOld" class="pwd-in" type="password" placeholder="原密码" autocomplete="current-password">
+    <input id="pwdNew" class="pwd-in" type="password" placeholder="新密码（6–16 位字母或数字）" autocomplete="new-password">
+    <input id="pwdNew2" class="pwd-in" type="password" placeholder="确认新密码" autocomplete="new-password">
+    <div class="pwd-err" id="pwdErr"></div>
+    <div class="pwd-acts">
+      <button class="pbtn sm" id="pwdCancel">取消</button>
+      <button class="pbtn primary sm" id="pwdSave">保存</button>
+    </div>
+  </div>`;
+  document.body.appendChild(mask);
+  const err = (m) => { const e = $("#pwdErr"); if (e) e.textContent = m; };
+  mask.onclick = (e) => { if (e.target === mask) closePwd(); };
+  $("#pwdCancel").onclick = closePwd;
+  $("#pwdSave").onclick = () => {
+    const o = $("#pwdOld").value, n = $("#pwdNew").value, n2 = $("#pwdNew2").value;
+    if (!o || !n) return err("请填写原密码与新密码");
+    if (!/^[A-Za-z0-9]{6,16}$/.test(n)) return err("新密码须为 6–16 位字母或数字");
+    if (n !== n2) return err("两次输入的新密码不一致");
+    if (n === o) return err("新密码不能与原密码相同");
+    err("");
+    /* 保存前再确认一次，避免误触把口令改掉 */
+    confirmBox({
+      title: "确定修改密码？",
+      sub: "修改后请用新密码登录，当前登录不会中断",
+      ok: "确定修改",
+      onOk: async (btn) => {
+        if (btn) btn.disabled = true;
+        try {
+          await API.post("/auth/password", { old: o, np: n });
+          /* 记住密码里存的是旧口令，改完就清掉，避免下次自动带错 */
+          try { localStorage.removeItem(REMEMBER_KEY); } catch (e) { }
+          closeConfirm(); closePwd();
+          toast("密码已修改，下次登录请用新密码", true);
+        } catch (e) {
+          closeConfirm();
+          err(e.message);
+        }
+      },
+    });
+  };
+  setTimeout(() => { const el = $("#pwdOld"); if (el) el.focus(); }, 60);
+}
+function closePwd() { const m = $("#pwdMask"); if (m) m.remove(); }
+/* 二次确认：改密码、退出登录共用；层级高于业务弹层，按键在最前 */
+function confirmBox({ title, sub, ok = "确定", danger = false, onOk, onCancel }) {
+  if ($("#cfMask")) return;
+  const mask = document.createElement("div");
+  mask.id = "cfMask"; mask.className = "cf-mask";
+  mask.innerHTML = `<div class="cf-box" role="dialog" aria-label="${esc(title)}">
+    <div class="cf-t">${esc(title)}</div>
+    <div class="cf-sub">${esc(sub)}</div>
+    <div class="cf-acts">
+      <button class="pbtn" id="cfCancel">取消</button>
+      <button class="pbtn primary${danger ? " danger" : ""}" id="cfOk">${esc(ok)}</button>
+    </div>
+  </div>`;
+  document.body.appendChild(mask);
+  const cancel = () => { closeConfirm(); onCancel && onCancel(); };
+  mask.addEventListener("click", (e) => { if (e.target === mask) cancel(); });
+  const c = mask.querySelector("#cfCancel");
+  if (c) c.onclick = cancel;
+  const o = mask.querySelector("#cfOk");
+  if (o) o.onclick = () => onOk && onOk(o);
+}
+function closeConfirm() { const m = $("#cfMask"); if (m) m.remove(); }
+/* 返回：训练中（已开始作答）二次确认——返回后本关不计入训练记录；
+   还没点「开始训练」时直接返回，不打扰 */
+function goBack() {
+  if (/^#\/train\//.test(location.hash) && TRAIN && TRAIN.started) return trainLeave();
+  if (SHELL.back) location.hash = SHELL.back;
+}
+function trainLeave() {
+  /* 确认期间也把训练停住：患者犹豫的十几秒不该算进本关计时 */
+  if (window.Games && Games.pause) Games.pause();
+  confirmBox({
+    title: "退出本次训练？",
+    sub: "返回后本关不再计入训练记录",
+    ok: "确定退出",
+    danger: true,
+    onOk: () => { closeConfirm(); trainQuit(); },
+    onCancel: () => { if (window.Games && Games.resume) Games.resume(); },
+  });
+}
+function askLogout() {
+  confirmBox({
+    title: "退出登录",
+    sub: "退出后需重新输入账号密码登录",
+    ok: "确定退出",
+    danger: true,
+    onOk: () => { closeConfirm(); logout(); },
+  });
 }
 function logout() {
   API.tk = ""; localStorage.removeItem("hs_ptk"); ME = null;
@@ -678,16 +801,65 @@ async function trainView(planId, program) {
   await ensureBanks();
   SHELL.title = "训练中"; SHELL.tab = "tasks"; SHELL.back = "#/tasks";
   const s = await API.post("/train/start", { planId, program });
-  TRAIN = { planId, program, level: s.level, params: s.params, trials: [], hinted: 0, startAt: Date.now(), session: s };
+  /* 每次进入训练都重置本轮状态：结算防重复标志、CPT 命中统计、提示等级，
+     否则同一页面里练第二关会一直被 __hsFinishing 拦住、结算不出来 */
+  window.__hsFinishing = false;
+  window.__cptStat = null;
+  hintLevel = 0;
+  if (window.Games && Games.stop) Games.stop();   // 若上一关停在「休息」里，先把时钟与定时器复位
+  TRAIN = { planId, program, level: s.level, params: s.params, trials: [], hinted: 0, startAt: Date.now(), started: false, session: s };
   Games.run(TRAIN);
 }
-const HUD = (extra = "") => `<div class="hud"><span class="hud-ico">${hsIcon(TRAIN.program)}</span><span>第 <b>${TRAIN.level}</b> 关</span>
-  <span>答对 <b id="score">0</b> 题</span>${extra}
-  <span style="margin-left:auto"><button class="pbtn sm" onclick="useHint()">提示</button>
-  <button class="pbtn sm" onclick="location.hash='#/tasks'">休息</button></span></div>`;
+/* 训练中的 HUD：答对数直接由本轮 trials 现算（每次重新渲染都要带上，否则换题就归零）；
+   「休息」= 暂停本关，不再是退出训练（见 trainPause） */
+const HUD = (extra = "") => {
+  const n = (TRAIN && TRAIN.trials) ? TRAIN.trials.filter(t => t.correct).length : 0;
+  return `<div class="hud"><span class="hud-ico">${hsIcon(TRAIN.program)}</span><span>第 <b>${TRAIN.level}</b> 关</span>
+  <span>答对 <b id="score" class="num">${n}</b> 题</span>${extra}
+  <span class="sp"><button class="pbtn sm" onclick="trainPause()">休息</button></span></div>`;
+};
+/* 提示已从患者端下线（仅医生端方案里保留、不计分），保留变量以免引擎赋值报错 */
 let hintLevel = 0;
-function useHint() { hintLevel = Math.min(hintLevel + 1, 3); toast("提示已显示（本关正确率将按80%折算）", true); const h = $("#hintbox"); if (h) h.textContent = ["", "提示：请再听一遍规则讲解。", "提示：示范演示——按题目要求先试一次。", "提示：可以排除一个明显错误的选项。"][hintLevel]; if (hintLevel >= 2) speak("提示，" + ($("#hintbox") ? $("#hintbox").textContent : "")); }
-function recordTrial(correct, rt, miss = false) { TRAIN.trials.push({ correct: !!correct, rt: Math.round(rt || 0), hinted: hintLevel > 0, miss }); const n = TRAIN.trials.filter(t => t.correct).length; if ($("#score")) $("#score").textContent = n; if ($("#star")) $("#star").textContent = n; }
+/* games.js 会把「本题正确答案」登记到 window.__hsAnswer（医生端方案页用）；患者端只保存不展示 */
+window.__hsAnswer = null;
+window.__hsSetAnswer = (a) => { window.__hsAnswer = a; };
+/* CPT（CA-01）的命中统计由引擎写入，结算时一并上报给服务端判定 */
+window.__cptStat = null;
+function recordTrial(correct, rt, miss = false) {
+  TRAIN.trials.push({ correct: !!correct, rt: Math.round(rt || 0), hinted: false, miss });
+  const n = TRAIN.trials.filter(t => t.correct).length;   // 答对题数与医生端方案同一口径（逐题计数）
+  const s = $("#score");
+  if (s) { s.textContent = n; s.classList.remove("bump"); void s.offsetWidth; s.classList.add("bump"); }
+}
+
+/* ---------- 休息 = 暂停（冻结计时与定时器，回来后接着练本关） ---------- */
+/* 暂停只提供「继续训练」：要真正离开请用返回箭头（带二次确认），
+   这样患者不会在休息时误触把本关作废 */
+function trainPause() {
+  if ($("#pauseMask")) return;
+  if (window.Games && Games.pause) Games.pause();
+  try { window.speechSynthesis && speechSynthesis.cancel(); } catch (e) { }
+  const mask = document.createElement("div");
+  mask.id = "pauseMask"; mask.className = "sheet-mask";
+  mask.innerHTML = `<div class="sheet pause-sheet" role="dialog" aria-label="训练已暂停">
+    <div class="pause-ico">⏸</div>
+    <b class="pause-t">训练已暂停</b>
+    <p class="pause-s">休息一下，回来后接着练这一关，计时和进度都已经停住</p>
+    <div class="pause-acts">
+      <button class="pbtn primary xl" onclick="trainResume()">继续训练</button>
+    </div>
+  </div>`;
+  document.body.appendChild(mask);
+}
+function trainResume() {
+  const m = $("#pauseMask"); if (m) m.remove();
+  if (window.Games && Games.resume) Games.resume();
+}
+function trainQuit() {
+  const m = $("#pauseMask"); if (m) m.remove();
+  if (window.Games && Games.stop) Games.stop();   // 恢复时钟并作废本关定时器
+  location.hash = "#/tasks";
+}
 
 /* ---------- 结算页（P6） ---------- */
 function settleView(r) {
@@ -696,14 +868,20 @@ function settleView(r) {
   const msg = r.adjust === "跳升1关" ? "连升2关，太棒了！" : r.adjust === "升1关" ? "通过，进入下一关！" :
     r.adjust === "降1关" ? "连续未通过，退回上一关再练练" : r.adjust === "保底第1关" ? "别灰心，我们回到第1关" :
     r.adjust === "医生锁定" ? "难度已由医生固定" : "再接再厉！";
+  /* 本周进度：把「这一次」放进本周目标里，让患者知道还差几次 */
+  const wk = r.week || null;
+  const wkLine = !wk || !wk.target ? ""
+    : wk.left > 0 ? `这是本周第 <b class="num">${wk.done}</b> 次训练，还差 <b class="num">${wk.left}</b> 次达标`
+      : `这是本周第 <b class="num">${wk.done}</b> 次训练，本周已达标`;
   pad(`<div class="pcard center" style="padding:22px 16px">
       <div class="result-star">${"⭐".repeat(stars)}${"☆".repeat(3 - stars)}</div>
       <div style="font-size:17px;font-weight:600">${msg}</div>
       <div style="width:100%;margin-top:4px">
-        ${[["本关正确率", r.accPct + "%"], ["平均反应时", r.avgRt + " ms"], ["使用提示", r.hinted + " 次"]]
+        ${[["答对题数", r.total ? `${r.correct || 0} / ${r.total} 题` : "—"], ["本关正确率", r.accPct + "%"], ["平均反应时", r.avgRt + " ms"]]
           .map(([k, v]) => `<div style="display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--c-line);font-size:14px">
             <span style="color:var(--c-text-3)">${k}</span><b class="num">${v}</b></div>`).join("")}
       </div>
+      ${wkLine ? `<div class="settle-wk${wk.left > 0 ? "" : " ok"}">${wkLine}</div>` : ""}
       <button class="pbtn primary xl" onclick="trainView(TRAIN.planId, TRAIN.program)">继续下一关</button>
       <button class="pbtn xl" onclick="location.hash='#/tasks'">返回任务清单</button>
       <div class="muted">训练记录已保存，医生端可实时查看</div>
@@ -712,56 +890,162 @@ function settleView(r) {
   speak(r.result === "未通过" ? "别灰心，我们继续努力" : "做得好，本关通过");
 }
 
-/* ---------- 训练记录（患者端第三页签，非诊断性） ---------- */
+/* ---------- 训练记录（当前训练周期 + 该周期明细，非诊断性） ---------- */
+/* 一个训练周期 = 医生下发的一次训练方案；四项指标由服务端 adherenceOf 统一口径，
+   与医生端「训练方案 / 依从性」同一套数字（应训练、已完成、达标周、中断周） */
+const REC = { sel: 0, all: false };
+/* 历史记录弹窗的数据快照：recordsView 每次刷新时写入，弹窗只读它 */
+const HIST = { periods: [], sel: 0 };
+/* 患者端不区分「疗程到期」与「医生终止」，历史方案一律显示「已完成」 */
+const STXT = { 进行中: "进行中", 已完成: "已完成", 已终止: "已完成" };
+function recMore() { REC.all = !REC.all; recordsView(); }
+/* 周期序号用中文：第一次 / 第二次 …（患者读「第 1 次」不如「第一次」顺口） */
+const CN_NO = "零一二三四五六七八九";
+function cnNo(n) {
+  n = +n || 0;
+  if (n <= 9) return CN_NO[n] || "";
+  if (n === 10) return "十";
+  if (n < 20) return "十" + CN_NO[n - 10];
+  const t = Math.floor(n / 10), r = n % 10;
+  return CN_NO[t] + "十" + (r ? CN_NO[r] : "");
+}
+const recTitle = (p) => `第${cnNo(p.seq)}次`;
+const rangeOf = (p) => (!p.startedAt ? "—" : p.active ? `${p.startedAt} 起` : `${p.startedAt}${p.finishedAt ? " ~ " + p.finishedAt : ""}`);
+/* 「本次训练方案」弹窗的数据快照：记录页刷新时从 /my/tasks 取各方案的项目清单 */
+const PPLAN = { plans: [] };
+/* 查看该次训练下发时的方案（项目清单 + 当前关卡）：只在应用内弹层展示，不进页面布局 */
+function openPlan(planId) {
+  if ($("#planMask")) return;
+  const pl = PPLAN.plans.find(x => x.id === +planId);
+  const pd = HIST.periods.find(x => x.planId === +planId) || null;
+  if (!pl) return;
+  const items = pl.items || [];
+  const gs = DOMAIN_ORDER.map(d => ({ d, items: items.filter(x => x.domain === d) })).filter(g => g.items.length);
+  const rest = items.filter(x => DOMAIN_ORDER.indexOf(x.domain) < 0);
+  if (rest.length) gs.push({ d: "其他训练", items: rest });
+  const mask = document.createElement("div");
+  mask.id = "planMask"; mask.className = "sheet-mask";
+  mask.innerHTML = `<div class="sheet" role="dialog" aria-label="训练方案">
+    <div class="sheet-h">
+      <b>${pd ? recTitle(pd) : ""}训练方案</b>
+      <button class="sheet-x" id="planClose" aria-label="关闭">✕</button>
+    </div>
+    <div class="sheet-sub">每周 ${pl.freq} 次 · 单次 ${pl.minutes} 分钟 · 共 ${pl.weeks} 周 · 共 ${items.length} 项</div>
+    <div class="sheet-body">
+      ${gs.map(g => `<div class="pplan-g">${g.d}</div>
+        ${g.items.map(t => `<div class="pplan-i"><span class="nm">${esc(t.name)}</span><span class="lv">第 ${t.level} 关</span></div>`).join("")}`).join("")}
+      ${!items.length ? `<div class="pday-empty">该方案里没有训练项目</div>` : ""}
+    </div>
+  </div>`;
+  document.body.appendChild(mask);
+  mask.addEventListener("click", (e) => { if (e.target === mask) closePlan(); });
+  const x = mask.querySelector("#planClose");
+  if (x) x.onclick = closePlan;
+}
+function closePlan() { const m = $("#planMask"); if (m) m.remove(); }
+/* 历史记录用底部弹层选择：不把列表塞进页面，避免下拉把页面拉长、也不必滚动回顶部 */
+function openHist() {
+  if ($("#histMask") || HIST.periods.length < 2) return;
+  const mask = document.createElement("div");
+  mask.id = "histMask"; mask.className = "sheet-mask";
+  mask.innerHTML = `<div class="sheet" role="dialog" aria-label="历史训练记录">
+    <div class="sheet-h">
+      <b>历史训练记录</b>
+      <button class="sheet-x" id="histClose" aria-label="关闭">✕</button>
+    </div>
+    <div class="sheet-sub">共 ${HIST.periods.length} 次训练，选择后查看该次的记录</div>
+    <div class="sheet-body">
+      ${HIST.periods.map(p => `<button class="prec-i${p.planId === HIST.sel ? " on" : ""}" onclick="recPick(${p.planId})">
+        <span class="nm"><b>${recTitle(p)}</b><i>${rangeOf(p)} · 每周 ${p.freq} 次</i></span>
+        <span class="st${p.active ? " on" : ""}">${STXT[p.status] || "已完成"}</span>
+      </button>`).join("")}
+    </div>
+  </div>`;
+  document.body.appendChild(mask);
+  mask.addEventListener("click", (e) => { if (e.target === mask) closeHist(); });
+  const x = mask.querySelector("#histClose");
+  if (x) x.onclick = closeHist;
+}
+function closeHist() { const m = $("#histMask"); if (m) m.remove(); }
+function recPick(id) { closeHist(); REC.sel = +id; REC.all = false; recordsView(); }
+function periodRow(p) {
+  const due = p.dueSessions || 0, done = p.sessions || 0;
+  return `<div class="pper${p.active ? " on" : ""}">
+    <div class="pper-h">
+      <b>${recTitle(p)}</b>
+      <button class="pper-plan" onclick="openPlan(${p.planId})" aria-label="查看${recTitle(p)}的训练方案">
+        <span class="si">${hsIcon("LM-02")}</span>方案
+      </button>
+      <span class="pper-st${p.active ? " on" : ""}">${STXT[p.status] || "已完成"}</span>
+    </div>
+    <div class="pper-m">${rangeOf(p)} · 每周 ${p.freq} 次 · 单次 ${p.minutes} 分钟 · 共 ${p.weeks} 周</div>
+    <div class="pp4">
+      <div><b class="num">${due}</b><span>应训练次数</span></div>
+      <div><b class="num">${done}</b><span>已完成次数</span></div>
+      <div><b class="num">${p.achievedWeeks || 0}</b><span>达标周</span></div>
+      <div><b class="num${p.interruptedWeeks ? " warn" : ""}">${p.interruptedWeeks || 0}</b><span>中断周</span></div>
+    </div>
+  </div>`;
+}
 async function recordsView() {
   SHELL.title = "训练记录"; SHELL.tab = "records"; SHELL.back = "";
-  const d = await API.get("/my/records?size=60");
-  const rows = d.rows || [];
-  const done = d.week ? d.week.done : 0;
-  const target = d.week ? d.week.target : 0;
-  const pct = target ? Math.min(100, Math.round(done / target * 100)) : 0;
-  const fmt = (t) => {
-    const s = String(t || "");
-    const day = s.slice(0, 10), hm = s.slice(11, 16);
-    const today = new Date(); const ymd = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-    const y = new Date(Date.now() - 86400000); const ymdY = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, "0")}-${String(y.getDate()).padStart(2, "0")}`;
-    return (day === ymd ? "今天 " : day === ymdY ? "昨天 " : day.slice(5) + " ") + hm;
-  };
+  await ensureBanks();
+  /* 周期卡的数据来自 train-summary；「查看方案」需要各方案的项目清单，一并取 tasks 做快照 */
+  const [ts, tk] = await Promise.all([
+    API.get("/my/train-summary").catch(() => null),
+    API.get("/my/tasks").catch(() => null),
+  ]);
+  const periods = ts ? (ts.periods || []) : [];
+  PPLAN.plans = tk ? (tk.plans || []) : [];
+  /* 默认看最近一次（进行中的排在最前）；选过的周期在重渲染后保持 */
+  const cur = periods.find(p => p.planId === REC.sel) || periods[0] || null;
+  if (cur) REC.sel = cur.planId;
+  HIST.periods = periods; HIST.sel = REC.sel;
+  /* 明细只取当前周期，切换周期即重新拉取，避免跨周期混在一起 */
+  const rec = cur ? await API.get(`/my/records?size=500&plan=${cur.planId}`).catch(() => null) : null;
+  const rows = rec ? (rec.rows || []) : [];
+  const infoOf = (code) => (BANK.trainings || []).find(x => x.code === code) || null;
+  const nameOf = (code) => { const t = infoOf(code); return t ? t.name : code; };
+  /* 明细按「每次训练」分割：session_id 相同的条目属于同一次训练（一场里连做几个项目算一次）；
+     服务端已按时间倒序给出，所以第一组就是最近一次训练 */
+  const sess = [];
+  rows.forEach(r => {
+    const key = r.sessionId || r.created_at || "";
+    let s = sess.find(x => x.key === key);
+    if (!s) { s = { key, at: String(r.created_at || ""), items: [] }; sess.push(s); }
+    s.items.push(r);
+  });
+  /* 默认只展开最近一次训练，其余折叠在「展开全部」里 */
+  const shown = REC.all ? sess : sess.slice(0, 1);
   pad(`
-    <div class="pcard" style="padding:16px">
-      <div style="display:flex;align-items:baseline;gap:6px;margin-bottom:10px">
-        <span style="font-size:15px;font-weight:600">本周训练</span>
-        <span class="muted" style="margin-left:auto;font-size:12.5px">${done}${target ? " / " + target : ""} 次</span>
-      </div>
-      <div style="height:8px;border-radius:99px;background:var(--c-surface-2);overflow:hidden">
-        <div style="height:100%;width:${pct}%;border-radius:99px;background:var(--c-primary);transition:width .4s"></div>
-      </div>
-      <div class="muted" style="margin-top:9px;font-size:12px;line-height:1.7">
-        ${target ? (done >= target ? "本周任务已完成，继续保持" : `还需完成 ${target - done} 次`) : "当前没有进行中的训练方案"}
-      </div>
+    <div class="psec prec-h">
+      <span class="si">${hsIcon("CA-01")}</span>历次训练
+      ${periods.length > 1 ? `<button class="prec-more" onclick="openHist()">历史记录<span class="arr">›</span></button>` : ""}
     </div>
 
-    <div class="pcard" style="padding:14px 16px">
-      <div style="display:flex;justify-content:space-between;font-size:13.5px;padding:3px 0">
-        <span style="color:var(--c-text-3)">累计训练</span><span>${d.sessions ?? "—"} 次 · ${d.total} 项</span>
-      </div>
-      <div style="display:flex;justify-content:space-between;font-size:13.5px;padding:3px 0">
-        <span style="color:var(--c-text-3)">已完成评估</span>
-        <span>${d.assessCount} 次${d.lastAssessAt ? " · 最近 " + String(d.lastAssessAt).slice(0, 10) : ""}</span>
-      </div>
-    </div>
+    <div class="pcard ${cur ? "ptstat" : "pblank"}">${cur ? periodRow(cur) : `<div class="pday-empty">医生还没有安排训练周期</div>`}</div>
 
-    <div class="psec"><span class="si">${hsIcon("CA-01")}</span>训练明细 <span class="cnt">${rows.length} 条</span></div>
-    <div class="pcard" style="padding:4px 14px">
-      ${rows.length ? rows.map(r => `
-        <div style="display:flex;align-items:center;gap:8px;padding:11px 0;border-bottom:1px solid var(--c-line);font-size:13px">
-          <span class="muted" style="width:76px;flex-shrink:0;font-size:12px">${fmt(r.created_at)}</span>
-          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.program)} · 第 ${r.level} 关</span>
-          <span class="muted" style="font-size:12px">${Math.round(r.acc * 100)}%</span>
-          <span style="font-size:11.5px;padding:1px 8px;border-radius:99px;flex-shrink:0;${r.result === "未通过" ? "background:var(--c-warning-soft);color:var(--c-warning)" : "background:var(--c-success-soft);color:var(--c-success)"}">${esc(r.result)}</span>
-        </div>`).join("") : `<div style="text-align:center;color:var(--c-text-3);font-size:13px;padding:18px 0">还没有训练记录，完成一次训练后会显示在这里</div>`}
-    </div>
-    <div class="muted" style="text-align:center;line-height:1.9">本页仅展示训练完成情况<br>评估结果请由医务人员解读</div>
+    <div class="psec pdayh"><span class="si">${hsIcon("LM-02")}</span>训练明细</div>
+    ${rows.length ? shown.map(s => `
+      <div class="psec psess">
+        <span class="at">${s.at ? s.at.slice(5, 10) + " " + s.at.slice(11, 16) : "时间未记录"}</span>
+        <span class="cnt">${s.items.length} 项</span>
+      </div>
+      <div class="pcard pday">
+        ${s.items.map(r => `<div class="pday-row">
+          <span class="t">${esc(nameOf(r.program))}</span>
+          <span class="lvl">第 ${r.level} 关</span>
+          <span class="acc num">${Math.round((r.acc || 0) * 100)}%</span>
+          <span class="rs ${r.result === "未通过" ? "warn" : "ok"}">${esc(r.result)}</span>
+        </div>`).join("")}
+      </div>`).join("") + (sess.length > 1 ? `
+      <button class="pmore" onclick="recMore()">
+        <span>${REC.all ? "收起" : `展开全部（共 ${rows.length} 项）`}</span>
+        <svg class="chev${REC.all ? " up" : ""}" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9.5l6 6 6-6"/></svg>
+      </button>` : "")
+      : `<div class="pcard pblank"><div class="pday-empty">${cur ? "本次还没有训练记录，完成一次训练后会显示在这里" : "医生安排训练后，这里会显示每次训练的明细"}</div></div>`}
+
+    <div class="muted" style="text-align:center;line-height:1.9">本页仅展示训练完成情况</div>
   `);
   setPad("训练记录");
 }

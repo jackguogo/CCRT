@@ -291,20 +291,25 @@ const App = {
       } catch (e) { msg.error(e.message); } finally { loading.value = false; }
     };
     const searchAssess = () => { aq.page = 1; loadAssess(); };
-    const exportAssess = () => { const p = aqs(); download("/export/assess?" + p.toString(), "assess.csv"); };
-    // 单次评估的项目与分值明细
+    /* 导出前二次确认：CSV 会带出患者姓名/门诊号等敏感字段，避免误点 */
+    const exportAssess = async () => {
+      if (!ares.total) return msg.warning("当前筛选条件下没有评估数据，无需导出");
+      try {
+        await mbx.confirm(`将按当前查询条件导出评估数据：共 ${ares.total} 条，导出为 CSV 文件；文件含患者姓名、门诊号等信息，请妥善保管。`, "导出当前结果",
+          { type: "warning", confirmButtonText: "确认导出", cancelButtonText: "取消" });
+      } catch (e) { return; }
+      const p = aqs(); download("/export/assess?" + p.toString(), "assess.csv");
+    };
+    // 单次评估的明细：量表区只记量表分，范式区按各范式自身指标（与医生端报告同源）
     const adetail = ref(false), adetailData = ref(null), adetailLoading = ref(false);
     const openAssess = async (row) => {
       adetail.value = true; adetailData.value = null; adetailLoading.value = true;
       try { adetailData.value = await api("/admin/assess/" + row.record_id); }
       catch (e) { msg.error(e.message); } finally { adetailLoading.value = false; }
     };
-    const itemScore = (p) => {
-      if (!p) return "-";
-      if (p.total !== undefined && p.total !== null) return p.total + " / " + (p.max || "-") + (p.adjust ? "（教育调整+" + p.adjust + "）" : "");
-      if (p.metrics) return Object.entries(p.metrics).map(([k, v]) => k + " " + v).join("；");
-      return "-";
-    };
+    const adChart = computed(() => (adetailData.value && adetailData.value.chart) || []);
+    const adScales = computed(() => adChart.value.filter(c => c.kind === "scale"));
+    const adParas = computed(() => adChart.value.filter(c => c.kind === "paradigm"));
 
     /* ---------- 训练记录 ---------- */
     const tq = reactive({ kw: "", program: "", result: "", dept: "", levelMin: null, levelMax: null, range: [], page: 1, size: 10 });
@@ -328,7 +333,15 @@ const App = {
       } catch (e) { msg.error(e.message); } finally { loading.value = false; }
     };
     const searchTrain = () => { tq.page = 1; loadTrain(); };
-    const exportTrain = () => { const p = tqs(); download("/export/train?" + p.toString(), "train.csv"); };
+    /* 训练记录导出同样二次确认（与评估数据一致） */
+    const exportTrain = async () => {
+      if (!tres.total) return msg.warning("当前筛选条件下没有训练记录，无需导出");
+      try {
+        await mbx.confirm(`将按当前查询条件导出训练记录：共 ${tres.total} 条，导出为 CSV 文件；文件含患者姓名、门诊号等信息，请妥善保管。`, "导出当前结果",
+          { type: "warning", confirmButtonText: "确认导出", cancelButtonText: "取消" });
+      } catch (e) { return; }
+      const p = tqs(); download("/export/train?" + p.toString(), "train.csv");
+    };
     const resetAssess = () => { Object.assign(aq, { kw: "", dept: "", doctor: "", hasReport: "", range: [], page: 1 }); loadAssess(); };
     const resetTrain = () => { Object.assign(tq, { kw: "", program: "", result: "", dept: "", levelMin: null, levelMax: null, range: [], page: 1 }); loadTrain(); };
 
@@ -395,7 +408,17 @@ const App = {
       catch (e) { msg.error(e.message); } finally { ctLoading.value = false; }
     };
     const pickCatalog = (k) => { ctTab.value = k; ctPage.value = 1; loadCatalog(); };
+    const CT_KIND = { scale: "量表", paradigm: "范式", training: "训练方案" };
     const toggleCatalog = async (r) => {
+      const kind = CT_KIND[ctTab.value] || "项目";
+      const act = r.enabled ? "停用" : "启用";
+      const tail = r.enabled
+        ? `停用后，医生新建方案时不能再选择该${kind}；已下发的方案与历史数据不受影响。`
+        : `启用后，医生新建方案时可重新选择该${kind}。`;
+      try {
+        await mbx.confirm(`确认${act}${kind}「${r.name}」？${tail}`, "确认" + act,
+          { type: "warning", confirmButtonText: act, cancelButtonText: "取消" });
+      } catch (e) { return; }
       try { await api(`/admin/catalog/${ctTab.value}/${r.code}`, { method: "PUT", body: { enabled: !r.enabled } }); msg.success(r.enabled ? "已停用" : "已启用"); loadCatalog(); }
       catch (e) { msg.error(e.message); }
     };
@@ -453,6 +476,11 @@ const App = {
       } catch (e) { msg.error(e.message); } finally { dSaving.value = false; }
     };
     const toggleDict = async (r) => {
+      const act = r.status ? "停用" : "启用";
+      try {
+        await mbx.confirm(`确认${act}字典项「${r.label}」？${r.status ? "停用后该项不再出现在下拉选项中，已使用它的历史数据保留不变。" : "启用后该项会重新出现在下拉选项中。"}`,
+          "确认" + act, { type: "warning", confirmButtonText: act, cancelButtonText: "取消" });
+      } catch (e) { return; }
       try { await api("/admin/dict/" + r.id, { method: "PUT", body: { status: r.status ? 0 : 1 } }); msg.success("已更新"); loadDict(); loadDicts(); } catch (e) { msg.error(e.message); }
     };
     const delDict = async (r) => {
@@ -514,7 +542,7 @@ const App = {
       dicts, dq, doctors, doctorsShown, dTotal, dPage, dSize, dlg, saving, uform, openUser, saveUser, resetPwd, permName, loadDoctors, searchDoctors, resetDoctors,
       aq2, accounts, accountsShown, aTotal, aPage, aSize, roleOpts, staffRoles, roleName, adlg, aSaving, aform, loadAccounts, searchAccounts, resetAccounts, openAccount, saveAccount, loadRoleOpts,
       pq, paccs, paccsShown, pPage, pSize, pdrawer, pdetail, openPatient, togglePacc, resetPaccPwd, ageOf, loadPaccs, searchPaccs, resetPaccs,
-      aq, aExpand, aMore, ares, filters, loadAssess, searchAssess, resetAssess, exportAssess, adetail, adetailData, adetailLoading, openAssess, itemScore,
+      aq, aExpand, aMore, ares, filters, loadAssess, searchAssess, resetAssess, exportAssess, adetail, adetailData, adetailLoading, openAssess, adScales, adParas,
       tq, tExpand, tMore, tres, loadTrain, searchTrain, resetTrain, exportTrain,
       roles, rolesShown, roleTree, rTotal, rPage, rSize, rq, rdlg, rSaving, rform, treeRef, loadRoles, searchRoles, resetRoles, openRole, saveRole, delRole,
       ctTab, ctRows, ctShown, ctPage, ctSize, ctKinds, ctLoading, ctDlg, ctSaving, ctForm, loadCatalog, pickCatalog, toggleCatalog, openCatalog, saveCatalog, minOf, minText,
@@ -829,8 +857,8 @@ const App = {
             </div>
           </div>
 
-          <el-dialog v-model="adetail" title="评估明细" width="620px">
-            <div v-if="adetailLoading"><el-skeleton :rows="5" animated /></div>
+          <el-dialog v-model="adetail" title="评估明细" width="760px">
+            <div v-if="adetailLoading"><el-skeleton :rows="6" animated /></div>
             <div v-else-if="adetailData">
               <el-descriptions :column="2" border size="small">
                 <el-descriptions-item label="患者">{{ dash(adetailData.record.patient_name) }}</el-descriptions-item>
@@ -838,15 +866,47 @@ const App = {
                 <el-descriptions-item label="评估医生">{{ dash(adetailData.record.doctor_name) }}</el-descriptions-item>
                 <el-descriptions-item label="评估时间">{{ dash((adetailData.record.started_at || '').slice(0, 16)) }}</el-descriptions-item>
               </el-descriptions>
-              <el-table :data="adetailData.items" size="small" style="width:100%;margin-top:12px">
-                <el-table-column label="类型" width="80" align="center">
-                  <template #default="s"><el-tag size="small" :type="s.row.kind === 'scale' ? 'primary' : 'success'" effect="plain">{{ s.row.kind === 'scale' ? '量表' : '范式' }}</el-tag></template>
+
+              <!-- 量表：只记量表分（得分 / 满分 / 参考区间 / 判读） -->
+              <div class="rep-sub" style="margin-top:16px">量表评定 <span>共 {{ adScales.length }} 项</span></div>
+              <el-table v-if="adScales.length" :data="adScales" size="small" border style="width:100%">
+                <el-table-column prop="name" label="量表" min-width="200" show-overflow-tooltip />
+                <el-table-column label="量表得分" width="118" align="center">
+                  <template #default="s"><b class="num" style="font-size:13px">{{ s.row.total != null ? s.row.total : "—" }}</b>
+                    <span style="color:var(--c-text-3);font-size:12px"> / {{ s.row.max != null ? s.row.max : "—" }}</span></template>
                 </el-table-column>
-                <el-table-column prop="name" label="项目" min-width="180" align="center" />
-                <el-table-column label="结果" min-width="240" align="center">
-                  <template #default="s"><span style="font-size:12px;color:var(--c-text-2)">{{ itemScore(s.row.payload) }}</span></template>
+                <el-table-column label="参考区间" width="110" align="center">
+                  <template #default="s"><span class="num" style="font-size:12px">{{ s.row.refText || "—" }}</span></template>
+                </el-table-column>
+                <el-table-column label="判读" min-width="190">
+                  <template #default="s"><span style="font-size:12px;color:var(--c-text-2)">{{ dash(s.row.verdict) }}</span></template>
                 </el-table-column>
               </el-table>
+              <div v-else style="font-size:12px;color:var(--c-text-3);padding:4px 0 8px">本次评估未包含量表</div>
+
+              <!-- 范式：每个项目按它自己的计分维度记指标 -->
+              <div class="rep-sub" style="margin-top:16px">范式评估 <span>共 {{ adParas.length }} 项</span></div>
+              <div v-if="adParas.length" class="pf-grid">
+                <div class="pf-card" v-for="m in adParas" :key="m.name">
+                  <div class="pf-hd">
+                    <span class="pf-name">{{ m.name }}</span>
+                    <span v-if="m.domain" class="pf-dom">{{ m.domain }}</span>
+                    <span v-if="m.scored && m.scored.max" class="pf-score">计分 <b class="num">{{ m.scored.total != null ? m.scored.total : "—" }}</b> / {{ m.scored.max }}</span>
+                  </div>
+                  <div v-if="m.scoreDim" class="pf-dim">
+                    <span class="pf-dim-k">计分维度：{{ m.scoreDim }}</span>
+                    <span v-if="m.scoreNote" class="pf-dim-n">{{ m.scoreNote }}</span>
+                  </div>
+                  <div v-if="m.metrics && m.metrics.length" class="pf-items">
+                    <div class="pf-item" :class="{ p: x.p, wide: String(x.v || '').length > 15 }" v-for="x in m.metrics" :key="x.k">
+                      <span class="pf-k">{{ x.k }}</span>
+                      <span class="pf-v num">{{ x.v }}</span>
+                    </div>
+                  </div>
+                  <div v-if="m.legacy" class="pf-legacy">{{ m.legacyNote }}</div>
+                </div>
+              </div>
+              <div v-else style="font-size:12px;color:var(--c-text-3);padding:4px 0">本次评估未包含范式</div>
             </div>
             <template #footer><el-button @click="adetail = false">关闭</el-button></template>
           </el-dialog>

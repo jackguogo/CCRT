@@ -849,6 +849,251 @@ body.patient .avatar {
 }
 body.patient .big-name { font-size: 20px; font-weight: 600; color: var(--c-text); }
 
+/* 任务页不再有「本周待办」卡（r122）：达标标准对患者不好判断，只留方案进度与待做项目 */
+/* 结算页：本周进度（这一次算第几次、还差几次） */
+body.patient .settle-wk {
+  width: 100%; margin-top: 10px; padding: 9px 12px; border-radius: 11px;
+  background: var(--c-primary-soft); color: var(--c-primary-active);
+  font-size: 12.5px; line-height: 1.5; text-align: center;
+}
+body.patient .settle-wk b { font-family: var(--font-num); font-size: 14px; }
+body.patient .settle-wk.ok { background: var(--c-success-soft); color: var(--c-success); }
+/* 训练任务卡片：疗程进度 + 每周频次 + 单次时长 */
+body.patient .ptrain { padding: 14px 16px 10px; }
+body.patient .ptr { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 5px 0; }
+body.patient .ptk { font-size: 13px; color: var(--c-text-3); }
+body.patient .ptv { font-size: 13.5px; color: var(--c-text); font-weight: 600; }
+body.patient .ptv b { font-size: 17px; font-family: var(--font-num); color: var(--c-primary-active); margin-right: 2px; }
+body.patient .ptv i { font-style: normal; font-weight: 400; color: var(--c-text-3); font-size: 12.5px; }
+body.patient .ptbar { height: 7px; border-radius: 99px; background: var(--c-surface-2); overflow: hidden; margin: 3px 0 7px; }
+body.patient .ptbar span { display: block; height: 100%; border-radius: 99px; background: var(--c-primary); transition: width .4s; }
+/* 六域分组标题：比普通分节更轻，作为域内方案的前置标签 */
+body.patient .psec.pdom { font-size: 12.5px; color: var(--c-text-3); font-weight: 600; margin-top: 4px; }
+body.patient .psec.pdom .si { color: var(--c-text-3); }
+/* 任务页只展示当前进行中的方案：不再有横滑容器、圆点与历史方案置灰样式 */
+/* 方案清单卡：六域分组 + 条目，与上方信息卡分开成块 */
+body.patient .ptlist { padding: 4px 14px 8px; }
+body.patient .ptlist .psec.pdom { margin: 10px 0 2px; padding-top: 10px; border-top: 1px solid var(--c-line); }
+body.patient .ptlist .psec.pdom:first-child { margin-top: 6px; padding-top: 4px; border-top: 0; }
+body.patient .pti { display: flex; align-items: center; gap: 10px; padding: 9px 0; }
+body.patient .pti + .pti { border-top: 1px solid var(--c-line); }
+body.patient .pti .ic {
+  width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--c-primary-soft); color: var(--c-primary-active);
+}
+body.patient .pti .ic .hs-ico { width: 18px; height: 18px; }
+body.patient .pti .tx { flex: 1; min-width: 0; }
+body.patient .pti .tx b { display: block; font-size: 14px; font-weight: 600; color: var(--c-text); }
+body.patient .pti .tx .muted { font-size: 11.5px; margin-top: 1px; }
+/* 任务页空态：当前没有进行中任务时给缩略插图（历史方案不在任务页展示） */
+body.patient .pnone { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 30px 20px 32px; }
+body.patient .pnone-ico { width: 148px; height: auto; }
+body.patient .pnone b { font-size: 14px; font-weight: 600; color: var(--c-text-2); margin-top: 10px; }
+body.patient .pnone p { font-size: 12px; color: var(--c-text-3); margin-top: 5px; line-height: 1.7; }
+body.patient .pnone-ico .s1 { fill: var(--c-surface); stroke: var(--c-line-strong); stroke-width: 1.6; }
+body.patient .pnone-ico .s2 { fill: var(--c-primary-soft); }
+body.patient .pnone-ico .s3 { stroke: var(--c-line-strong); stroke-width: 1.8; stroke-linecap: round; }
+body.patient .pnone-ico .s4 { fill: var(--c-primary); }
+body.patient .pnone-ico .s5 { stroke: var(--c-surface); stroke-width: 2; stroke-linecap: round; }
+body.patient .pnone-ico .s6 { fill: var(--c-surface); stroke: var(--c-line-strong); stroke-width: 1.6; }
+/* 我的：账号卡片独立（姓名 + 账号 + 右侧编辑/改密码入口） */
+body.patient .pme { padding: 0; overflow: hidden; }
+body.patient .pme-hd { display: flex; align-items: center; gap: 12px; padding: 16px 14px; }
+body.patient .pme-fam {
+  font-size: 11px; padding: 2px 9px; border-radius: 99px;
+  background: var(--c-info-soft); color: var(--c-info); flex-shrink: 0;
+}
+body.patient .pme-edit {
+  width: 34px; height: 34px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--c-primary-line); border-radius: 10px; background: var(--c-primary-soft);
+  color: var(--c-primary-active); cursor: pointer; touch-action: manipulation; transition: background .15s;
+}
+body.patient .pme-edit .hs-ico { width: 17px; height: 17px; }
+body.patient .pme-edit:active { background: var(--c-primary-line); }
+/* 我的：个人信息独立成卡（与账号卡分开，行距放大到可点读） */
+body.patient .pcard.pme-info { padding: 2px 14px; }
+body.patient .pme-info .me-info-r { padding: 13px 0; }
+body.patient .me-info-r { display: flex; justify-content: space-between; gap: 14px; font-size: 13px; }
+body.patient .me-info-r + .me-info-r { border-top: 1px solid var(--c-line); }
+body.patient .me-info-r .k { color: var(--c-text-3); flex-shrink: 0; }
+body.patient .me-info-r .v { color: var(--c-text); text-align: right; }
+/* 我的：退出登录单独放在页面靠下，与上面的信息卡拉开距离 */
+body.patient .me-out { margin: 26px 0 12px; }
+body.patient .pbtn.out {
+  width: 100%; height: 48px; border-radius: 13px;
+  background: var(--c-surface); border: 1px solid var(--c-line);
+  color: var(--c-danger); font-size: 15px; font-weight: 600;
+}
+body.patient .pbtn.out:active { background: var(--c-danger-soft); }
+/* 二次确认弹层（改密码 / 退出登录）：比业务弹层更高一层 */
+body.patient .cf-mask {
+  position: fixed; inset: 0; z-index: 70; background: rgba(15, 23, 42, .45);
+  display: flex; align-items: center; justify-content: center; padding: 0 26px;
+  animation: sheetFade .16s ease;
+}
+body.patient .cf-box {
+  width: 100%; max-width: 300px; padding: 20px 18px 14px;
+  background: var(--c-surface); border-radius: 16px; text-align: center;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, .26);
+  animation: sheetUp .18s ease;
+}
+body.patient .cf-t { font-size: 16px; font-weight: 600; color: var(--c-text); }
+body.patient .cf-sub { font-size: 12.5px; color: var(--c-text-3); line-height: 1.7; margin: 8px 0 18px; }
+body.patient .cf-acts { display: flex; gap: 10px; }
+body.patient .cf-acts .pbtn { flex: 1; height: 42px; padding: 0; font-size: 14px; border-radius: 11px; }
+body.patient .pbtn.danger { background: var(--c-danger); border-color: var(--c-danger); color: #fff; }
+body.patient .pbtn.danger:active { background: #a82c25; }
+body.patient .pbtn.danger:disabled { opacity: .6; }
+/* 训练记录：每个周期的四项口径 */
+body.patient .pp4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 9px; text-align: center; }
+body.patient .pp4 > div { background: var(--c-surface-2); border-radius: 9px; padding: 7px 2px 6px; }
+body.patient .pp4 b { display: block; font-family: var(--font-num); font-size: 16px; font-weight: 700; color: var(--c-text); line-height: 1.15; }
+body.patient .pp4 b.warn { color: var(--c-warning); }
+body.patient .pp4 span { font-size: 10px; color: var(--c-text-3); }
+/* 记录页：训练周期（小标题 + 历史记录切换 + 当前周期卡） */
+body.patient .ptstat { padding: 8px 14px 6px; }
+body.patient .pper { padding: 10px 0 11px; border-top: 1px solid var(--c-line); }
+body.patient .ptstat .pper:first-child { border-top: 0; padding-top: 6px; }
+body.patient .psec.prec-h { margin: 2px 2px 0; }
+body.patient .prec-more {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 3px;
+  padding: 3px 2px; border: 0; background: none; cursor: pointer;
+  font-size: 12px; font-weight: 500; color: var(--c-primary-active);
+}
+body.patient .prec-more .arr { font-size: 15px; line-height: 1; margin-left: 1px; color: var(--c-text-4); }
+/* 历史记录：底部弹层 */
+body.patient .sheet-mask {
+  position: fixed; inset: 0; z-index: 60; background: rgba(15, 23, 42, .42);
+  display: flex; align-items: center; justify-content: center; padding: 0 20px;
+  animation: sheetFade .18s ease;
+}
+/* 应用区域内的轻量弹窗：两侧留边、宽 350 左右，不遮挡整屏上下文 */
+body.patient .sheet {
+  width: 100%; max-width: 360px; min-height: 0; max-height: 68vh;
+  display: flex; flex-direction: column;
+  background: var(--c-surface); border-radius: 16px;
+  padding: 15px 15px 11px;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, .24);
+  animation: sheetUp .2s ease;
+}
+body.patient .sheet-h { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+body.patient .sheet-h b { font-size: 16px; font-weight: 600; color: var(--c-text); }
+body.patient .sheet-x {
+  width: 28px; height: 28px; flex-shrink: 0; border: 0; border-radius: 50%;
+  background: var(--c-surface-2); color: var(--c-text-3); font-size: 13px; line-height: 1;
+  display: flex; align-items: center; justify-content: center; cursor: pointer;
+}
+body.patient .sheet-sub { font-size: 12px; color: var(--c-text-3); margin: 4px 0 10px; }
+body.patient .sheet-body { overflow-y: auto; -webkit-overflow-scrolling: touch; margin: 0 -4px; padding: 0 4px; }
+body.patient .sheet-body .prec-i { padding: 13px 6px; }
+@keyframes sheetFade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes sheetUp { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
+body.patient .prec-i {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 10px 2px; border: 0; border-top: 1px solid var(--c-line);
+  background: none; text-align: left; cursor: pointer;
+}
+body.patient .prec-i:first-child { border-top: 0; }
+body.patient .prec-i .nm { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+body.patient .prec-i .nm b { font-size: 13px; font-weight: 600; color: var(--c-text); }
+body.patient .prec-i .nm i { font-style: normal; font-size: 11px; color: var(--c-text-3); font-family: var(--font-num); }
+body.patient .prec-i .st {
+  font-size: 10.5px; padding: 1px 8px; border-radius: 99px; flex-shrink: 0;
+  background: var(--c-surface-2); color: var(--c-text-3);
+}
+body.patient .prec-i .st.on { background: var(--c-primary-soft); color: var(--c-primary-active); }
+body.patient .prec-i.on { background: var(--c-primary-soft); border-radius: 10px; padding-left: 8px; padding-right: 8px; }
+body.patient .prec-i.on + .prec-i { border-top-color: transparent; }
+body.patient .pper-h { display: flex; align-items: center; gap: 8px; }
+body.patient .pper-h b { font-size: 13.5px; font-weight: 600; color: var(--c-text); }
+body.patient .pper-st {
+  font-size: 10.5px; padding: 1px 8px; border-radius: 99px;
+  background: var(--c-surface-2); color: var(--c-text-3); flex-shrink: 0;
+  margin-left: auto;
+}
+body.patient .pper-st.on { background: var(--c-primary-soft); color: var(--c-primary-active); }
+/* 每次训练右侧的「方案」入口：点开看该次下发训练了哪些项目 */
+/* 每次训练标题右侧的「方案」入口：紧贴序号、主色描边，一眼可见可点 */
+body.patient .pper-plan {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 10px 3px 8px; border: 1px solid var(--c-primary-line); border-radius: 99px;
+  background: var(--c-primary-soft); color: var(--c-primary-active);
+  font-size: 11.5px; font-weight: 600; line-height: 1.5;
+  cursor: pointer; touch-action: manipulation; transition: background .15s;
+}
+body.patient .pper-plan:active { background: var(--c-primary-line); }
+body.patient .pper-plan .si { display: inline-flex; color: var(--c-primary-active); }
+body.patient .pper-plan .si .hs-ico { width: 14px; height: 14px; }
+body.patient .pper-m { font-size: 11px; color: var(--c-text-3); margin-top: 3px; font-family: var(--font-num); }
+body.patient .pper-g { display: flex; gap: 16px; margin-top: 7px; font-size: 11.5px; color: var(--c-text-3); }
+body.patient .pper-g b { font-family: var(--font-num); font-size: 14px; color: var(--c-text); margin-right: 2px; }
+/* 训练方案弹窗：按域列出该次训练的项目与关卡 */
+body.patient .pplan-g { font-size: 11.5px; font-weight: 600; color: var(--c-text-3); margin: 11px 0 1px; }
+body.patient .pplan-g:first-child { margin-top: 2px; }
+body.patient .pplan-i {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 0; border-top: 1px solid var(--c-line); font-size: 13px;
+}
+body.patient .pplan-i .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--c-text); }
+body.patient .pplan-i .lv { font-size: 11.5px; color: var(--c-text-3); flex-shrink: 0; }
+
+/* 当天完成情况 */
+body.patient .pday { padding: 12px 14px 6px; }
+body.patient .pday-h { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-bottom: 6px; }
+body.patient .pday-h b { font-size: 13.5px; color: var(--c-text); }
+body.patient .pday-row {
+  display: flex; align-items: center; gap: 8px; padding: 9px 0;
+  border-top: 1px solid var(--c-line); font-size: 13px;
+}
+body.patient .pday-row .dt { font-size: 11px; color: var(--c-text-4); font-family: var(--font-num); width: 34px; flex-shrink: 0; }
+body.patient .pday-row .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--c-text); }
+body.patient .pday-row .lvl { font-size: 11.5px; color: var(--c-text-3); flex-shrink: 0; }
+body.patient .pday-row .acc { font-size: 12px; font-weight: 600; color: var(--c-text-2); flex-shrink: 0; }
+body.patient .pday-row .rs { font-size: 11px; padding: 1px 7px; border-radius: 99px; flex-shrink: 0; }
+body.patient .pday-row .rs.ok { background: var(--c-success-soft); color: var(--c-success); }
+body.patient .pday-row .rs.warn { background: var(--c-warning-soft); color: var(--c-warning); }
+body.patient .pday-empty { padding: 14px 0 16px; text-align: center; font-size: 12.5px; color: var(--c-text-3); }
+/* 空态卡：纵向留白交给 pday-empty，保证「历次训练 / 训练明细」两处空态高度一致 */
+body.patient .pcard.pblank { padding: 0 14px; }
+/* 训练明细：日期口径放在分节标题右侧，明细按认知域分卡 */
+body.patient .psec.pdayh { margin: 2px 2px 0; }
+/* 训练明细：按「每次训练」分割，分割头给该次训练的时间与项数 */
+body.patient .psec.psess { margin: 11px 2px 0; font-size: 12.5px; }
+body.patient .psec.pdayh + .psec.psess { margin-top: 3px; }
+body.patient .psec.psess .at { font-family: var(--font-num); font-weight: 600; color: var(--c-text-2); letter-spacing: .2px; }
+body.patient .psec.psess .cnt { margin-left: auto; }
+body.patient .pcard.pday { padding: 4px 14px 6px; }
+body.patient .pcard.pday .pday-row:first-child { border-top: 0; }
+body.patient .pmore {
+  display: flex; align-items: center; justify-content: center; gap: 5px; width: 100%;
+  margin-top: 10px; padding: 11px 0; border: 1px solid var(--c-line); border-radius: 12px;
+  background: var(--c-surface); color: var(--c-text-2); font-size: 12.5px; font-weight: 600;
+  cursor: pointer; touch-action: manipulation;
+}
+body.patient .pmore .chev { transition: transform .2s; color: var(--c-text-3); }
+body.patient .pmore .chev.up { transform: rotate(180deg); }
+
+/* 修改密码弹层 */
+body.patient .pwd-mask {
+  position: fixed; inset: 0; z-index: 60; background: rgba(15, 23, 42, .42);
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+body.patient .pwd-box {
+  width: 100%; max-width: 340px; background: var(--c-surface); border-radius: 16px;
+  padding: 18px 18px 16px; box-shadow: 0 12px 32px rgba(15, 23, 42, .22);
+}
+body.patient .pwd-t { font-size: 16px; font-weight: 600; color: var(--c-text); }
+body.patient .pwd-sub { font-size: 11.5px; color: var(--c-text-3); margin: 3px 0 12px; }
+body.patient .pwd-in {
+  width: 100%; height: 44px; margin-bottom: 9px; padding: 0 12px; font-size: 15px;
+  border: 1px solid var(--c-line-strong); border-radius: 10px; background: var(--c-surface); color: var(--c-text);
+}
+body.patient .pwd-in:focus { outline: none; border-color: var(--c-primary); box-shadow: 0 0 0 3px var(--c-primary-soft); }
+body.patient .pwd-err { min-height: 16px; font-size: 11.5px; color: var(--c-danger); line-height: 1.5; }
+body.patient .pwd-acts { display: flex; gap: 10px; margin-top: 8px; }
+body.patient .pwd-acts .pbtn { flex: 1; }
+
 /* 训练进行中（沉浸式 HUD） */
 body.patient .hud {
   background: #123f36; color: #fff; padding: 9px 12px; display: flex; gap: 12px;
@@ -858,6 +1103,19 @@ body.patient .hud b { font-size: 15px; font-family: var(--font-num); }
 body.patient .hud .hud-ico { display: inline-flex; color: #9fe3d6; }
 body.patient .hud .hud-ico .hs-ico { width: 17px; height: 17px; }
 body.patient .hud .pbtn { background: rgba(255, 255, 255, .14); border: none; color: #fff; padding: 5px 10px; font-size: 12px; }
+body.patient .hud .sp { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+/* 答对题数变化时轻微放大，给患者一个「记上了」的反馈（与医生端方案页的得分动效一致） */
+body.patient .hud b.bump { animation: hudBump .28s ease; display: inline-block; }
+@keyframes hudBump { 0% { transform: scale(1); } 45% { transform: scale(1.35); color: #7cf0c8; } 100% { transform: scale(1); } }
+/* 休息 = 暂停：应用内小卡片，告诉患者计时已停住，可继续或结束本轮 */
+body.patient .pause-sheet { align-items: center; text-align: center; padding: 18px 16px 14px; }
+body.patient .pause-ico {
+  width: 46px; height: 46px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  background: var(--c-primary-soft); color: var(--c-primary-active); font-size: 20px; line-height: 1;
+}
+body.patient .pause-t { font-size: 16px; font-weight: 600; color: var(--c-text); margin-top: 11px; }
+body.patient .pause-s { font-size: 12.5px; color: var(--c-text-3); line-height: 1.75; margin: 6px 2px 0; }
+body.patient .pause-acts { width: 100%; display: flex; flex-direction: column; gap: 9px; margin-top: 14px; }
 body.patient .stim {
   font-size: 44px; font-weight: 700; background: #fff; border: 2px solid var(--c-line);
   border-radius: var(--radius-lg); padding: 10px 26px; box-shadow: var(--shadow-xs);

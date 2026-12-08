@@ -3202,21 +3202,17 @@ const App = {
       }
       return { cells, weeks };
     });
+    /* 依从性口径由服务端统一算（与患者端「训练记录」同一套），这里直接取，避免两端各算各的 */
     const recAdhStats = computed(() => {
       const pl = recAdhPlan.value;
       if (!pl) return null;
       const wk = pl.weekly || [];
-      // 中断周只统计「已完整过去」的周：疗程还在跑时，后面的空周不算中断
-      const t0 = new Date(); t0.setHours(0, 0, 0, 0);
-      const elapsed = (w) => {
-        const s = new Date(String(w.week) + "T00:00:00");
-        return !isNaN(s.getTime()) && new Date(s.getTime() + 6 * 86400000) < t0;
-      };
       return {
-        weeks: wk.length,
-        okWeeks: wk.filter(w => w.rate >= 80).length,
-        missWeeks: wk.filter(w => w.sessions === 0 && elapsed(w)).length,
-        rate: pl.expectSessions ? Math.round((pl.doneSessions / pl.expectSessions) * 100) : 0,
+        weeks: pl.dueWeeks || wk.length,
+        totalWeeks: pl.weeks,
+        okWeeks: pl.okWeeks != null ? pl.okWeeks : wk.filter(w => w.rate >= 80).length,
+        missWeeks: pl.missWeeks != null ? pl.missWeeks : wk.filter(w => w.sessions === 0 && w.over).length,
+        rate: pl.progress || 0,
         done: pl.doneSessions, expect: pl.expectSessions, target: pl.target, freq: pl.freq,
       };
     });
@@ -4518,6 +4514,9 @@ const App = {
                   <el-table-column label="正确率" min-width="80" align="center">
                     <template #default="s"><span class="mono" :style="{ color: s.row.accPct >= 80 ? 'var(--c-success)' : 'var(--c-warning)' }">{{ s.row.accPct }}%</span></template>
                   </el-table-column>
+                  <el-table-column label="答对" min-width="80" align="center">
+                    <template #default="s"><span class="mono">{{ s.row.total_cnt ? s.row.correct_cnt + " / " + s.row.total_cnt : "—" }}</span></template>
+                  </el-table-column>
                   <el-table-column label="平均反应时" min-width="100" align="center"><template #default="s"><span class="mono">{{ s.row.avg_rt }} ms</span></template></el-table-column>
                   <el-table-column label="提示" min-width="70" align="center"><template #default="s"><span class="mono">{{ s.row.hint_cnt }}</span></template></el-table-column>
                   <el-table-column label="结果" min-width="80" align="center">
@@ -4552,7 +4551,7 @@ const App = {
               <template v-if="recAdhPlan && recAdhPlan.doneSessions">
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
                   <div>
-                    <div class="mini-h">每周执行情况 <span>实际次数 vs 方案目标 {{ recAdhPlan.target }} 次/周 · 达标 {{ recAdhStats ? recAdhStats.okWeeks : 0 }}/{{ recAdhPlan.weeks }} 周</span></div>
+                    <div class="mini-h">每周执行情况 <span>实际次数 vs 方案目标 {{ recAdhPlan.target }} 次/周 · 已过 {{ recAdhStats ? recAdhStats.weeks : 0 }} 周，达标 {{ recAdhStats ? recAdhStats.okWeeks : 0 }} 周</span></div>
                     <div ref="recWeek" style="height:250px"></div>
                   </div>
                   <div>

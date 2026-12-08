@@ -1,8 +1,9 @@
-# HS-CRT-01 体验版｜医生端单端上线（镜像部署版）
+# HS-CRT-01 体验版｜三端上线（镜像部署版）
 # 镜像由 GitHub Actions 构建并推送到 GHCR，服务器无需源码 / git / 编译工具。
 # 用法：把本文件放到任意目录后  docker compose pull && docker compose up -d
-# 本期只把医生端 3211 映射到宿主机 127.0.0.1，由宝塔 Nginx 反代对外。
-# 3210 / 3212 在容器内仍监听，但宿主机不可达，公网自然访问不到。
+# 三端口均只映射宿主机 127.0.0.1，由宝塔 Nginx 分别反代对外：
+#   管理端 3210 / 医生端 3211 / 患者端 3212
+# 公网只能经 Nginx + HTTPS 进来，不直接暴露容器端口。
 services:
   app:
     image: ghcr.io/jackguogo/ccrt:latest
@@ -14,7 +15,9 @@ services:
       PORT_DOCTOR: "3211"
       PORT_PATIENT: "3212"
     ports:
+      - "127.0.0.1:3210:3210"
       - "127.0.0.1:3211:3211"
+      - "127.0.0.1:3212:3212"
     volumes:
       - hscrt01-data:/app/data
     healthcheck:

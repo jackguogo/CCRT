@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS train_record(
   id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER NOT NULL, patient_id INTEGER NOT NULL,
   program TEXT NOT NULL, level INTEGER NOT NULL, duration_s INTEGER DEFAULT 0, acc REAL DEFAULT 0,
   avg_rt INTEGER DEFAULT 0, hint_cnt INTEGER DEFAULT 0, result TEXT DEFAULT '', adjust TEXT DEFAULT '',
+  correct_cnt INTEGER DEFAULT 0, total_cnt INTEGER DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now','localtime')));
 CREATE TABLE IF NOT EXISTS plan_lib(
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'assess',
@@ -275,6 +276,13 @@ try {
   const n = db.prepare("UPDATE train_record SET session_id=created_at WHERE session_id IS NULL OR TRIM(session_id)=''").run().changes;
   if (n) console.log(`迁移：${n} 条训练记录按时间戳回填 session_id`);
   db.exec("CREATE INDEX IF NOT EXISTS ix_train_record_session ON train_record(patient_id, session_id)");
+}
+// 训练记录增加「答对题数 / 总题数」：患者端训练中 HUD 的「答对 N 题」与结算页、
+// 医生端训练明细共用同一组数字（此前只存正确率，题数无法回溯）
+{
+  const cols = db.prepare("PRAGMA table_info(train_record)").all().map(c => c.name);
+  if (!cols.includes("correct_cnt")) db.exec("ALTER TABLE train_record ADD COLUMN correct_cnt INTEGER DEFAULT 0");
+  if (!cols.includes("total_cnt")) db.exec("ALTER TABLE train_record ADD COLUMN total_cnt INTEGER DEFAULT 0");
 }
 // 同一场次的判定间隔（分钟）：与上一条记录的间隔在此之内视为同一次训练
 const SESSION_GAP_MIN = 60;
@@ -682,17 +690,84 @@ function buildConclusion(radar, results) {
   return lines.join("\n");
 }
 
-/* ---------------- 引擎：训练自适应（PRD 表7-1 统一规则） ---------------- */
+/* ---------------- 引擎：训练自适应（PRD 表7-1 统一规则） ----------------
+   口径必须与医生端方案页（web/train/<code>.html 里的结算 mock）完全一致，否则同一个
+   trials 在「医生端预览试玩」和「患者端真实训练」会得到不同结论：
+   1) 反应时门槛只在关卡参数里配了 rtl 时才生效。24 个方案里只有 EX-01 配了 rtl，
+      记忆/语言/社会认知类任务单题耗时本来就常 >5s（数字传真一轮要记忆+输入），
+      用 5000ms 兜底会把「全对」判成未通过；
+   2) 优秀允许 ≤1 次漏报（CPT 类任务偶发漏报不应一票否决跳关）。 */
 function judgeLevel(trials, levelParams) {
   const valid = trials.length || 1;
   const hinted = trials.filter(t => t.hinted).length;
   const accRaw = trials.filter(t => t.correct).length / valid;
-  const acc = hinted ? accRaw * 0.8 : accRaw;               // 使用提示的关卡按80%折算
+  const acc = hinted ? accRaw * 0.8 : accRaw;               // 使用提示的关卡按80%折算（提示已下线，仅兼容历史）
   const avgRt = Math.round(trials.reduce((a, t) => a + (t.rt || 0), 0) / valid);
-  const rtLimit = (levelParams && levelParams.rtl) ? levelParams.rtl : 5000;
-  const pass = acc >= 0.80 && avgRt <= rtLimit;
-  const excellent = acc >= 0.95 && trials.every(t => !t.miss);
-  return { acc: Math.round(acc * 1000) / 1000, accPct: Math.round(acc * 100), avgRt, hinted, pass, excellent };
+  const rtLimit = (levelParams && levelParams.rtl) ? levelParams.rtl : null;
+  const miss = trials.filter(t => t.miss).length;
+  const pass = acc >= 0.80 && (rtLimit == null || avgRt <= rtLimit);
+  const excellent = acc >= 0.95 && miss <= 1;
+  return { acc: Math.round(acc * 1000) / 1000, accPct: Math.round(acc * 100), avgRt, hinted, rtLimit, miss, pass, excellent };
+}
+
+/* ---------------- 训练依从性：医生端与患者端唯一口径 ----------------
+   周起点固定为周一；中断周只统计「已完整过去」的周（疗程还在跑时本周不算中断）；
+   达标周 = 该周场次 ≥ 目标频次的 80%；应训练次数 = 整个疗程（总周数 × 每周频次），
+   与方案里的「每周 M 次 · 共 N 周」直接对得上。
+   ref 取 finished_at（周期已结束则定格）与今天的较早者。 */
+const YMD = (dt) => dt.getFullYear() + "-" + String(dt.getMonth() + 1).padStart(2, "0") + "-" + String(dt.getDate()).padStart(2, "0");
+function mondayOfDate(dstr) {
+  const d = new Date(dstr + "T00:00:00");
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return d;
+}
+function adherenceOf({ startAt, weeks, freq, recs, finishedAt }) {
+  const target = Math.max(1, freq || 1);
+  const totalWeeks = Math.max(1, weeks || 12);
+  const t0 = new Date(); t0.setHours(0, 0, 0, 0);
+  const fin = String(finishedAt || "").slice(0, 10);
+  const ref = fin ? new Date(fin + "T00:00:00") : t0;
+  const startMon = mondayOfDate(startAt || YMD(t0));
+  /* 按天归集场次与时长，再落进周桶：同一天同一 session 只算 1 次 */
+  const daySess = {}, dayMin = {};
+  for (const r of recs) {
+    const d = String(r.created_at || r.d || "").slice(0, 10);
+    if (!d) continue;
+    (daySess[d] = daySess[d] || new Set()).add(r.session_id || ("r" + (r.id || d)));
+    dayMin[d] = (dayMin[d] || 0) + (+r.duration_s || 0);
+  }
+  const weekly = [];
+  let elapsedWeeks = 0, okWeeks = 0, missWeeks = 0;
+  for (let i = 0; i < totalWeeks; i++) {
+    const ws = new Date(startMon.getTime() + i * 7 * 86400000);
+    const we = new Date(ws.getTime() + 6 * 86400000);
+    const set = new Set();
+    let secs = 0;
+    for (let k = 0; k < 7; k++) {
+      const d = YMD(new Date(ws.getTime() + k * 86400000));
+      if (daySess[d]) daySess[d].forEach(x => set.add(x));
+      secs += dayMin[d] || 0;
+    }
+    const sessions = set.size;
+    const rate = Math.min(100, Math.round(sessions / target * 100));
+    const over = we < ref;                 // 这一周是否已完整过去
+    if (ws <= ref) elapsedWeeks = i + 1;   // 本周已开始 → 计入应完成
+    if (rate >= 80) okWeeks++;
+    if (sessions === 0 && over) missWeeks++;
+    weekly.push({ week: YMD(ws), sessions, minutes: Math.round(secs / 60), target, rate, over });
+  }
+  const allSess = new Set();
+  for (const r of recs) allSess.add(r.session_id || ("r" + (r.id || r.created_at)));
+  const elapsed = Math.max(1, elapsedWeeks);
+  /* 应训练次数按整个疗程算（共 N 周 × 每周 M 次），与方案里「每周 M 次 · 共 N 周」直接对得上，
+     不再按已过周数滚动；完成率同口径，避免患者看不懂「12 周 3 次/周」却只要求 12 次 */
+  const totalDue = totalWeeks * target;
+  return {
+    startAt: YMD(startMon), totalWeeks, elapsedWeeks: elapsed,
+    target, dueSessions: totalDue, doneSessions: allSess.size,
+    okWeeks, missWeeks, weekly,
+    progress: Math.min(100, Math.round(allSess.size / Math.max(1, totalDue) * 100)),
+  };
 }
 
 /* ---------------- 引擎：训练推荐（SRS FR-D-09） ---------------- */
@@ -1773,7 +1848,7 @@ app.post("/api/v1/train/start", auth, (req, res) => {
   ok(res, { program: pr.code, name: pr.name, domain: pr.domain, archetype: pr.archetype, desc: pr.desc, level, params: pr.levels[level - 1], locked: !!plan.locked, failStreak: streak });
 });
 app.post("/api/v1/train/result", auth, (req, res) => {
-  const { planId, program, level, durationS = 0, trials = [] } = req.body || {};
+  const { planId, program, level, durationS = 0, trials = [], cpt = null } = req.body || {};
   const plan = db.prepare("SELECT * FROM train_plan WHERE id=?").get(planId);
   if (!plan) return bad(res, 404, "训练方案不存在");
   if (req.user.role === "patient" && req.user.refId !== plan.patient_id) return bad(res, 403, "无权限：该方案不属于当前患者");
@@ -1782,7 +1857,16 @@ app.post("/api/v1/train/result", auth, (req, res) => {
   if (!pr) return bad(res, 404, "训练项目不存在");
   // 关卡越界一律夹到合法区间，避免 judgeLevel 拿到 undefined 关卡配置
   const lv = Math.max(1, Math.min(pr.levels.length, Number(level) || 1));
-  const jp = judgeLevel(trials, pr.levels[lv - 1]);
+  let jp = judgeLevel(trials, pr.levels[lv - 1]);
+  /* CA-01（CPT，表7-1）：目标命中率 <50% 时，大量正确抑制堆出来的高正确率不可信 → 判未通过，
+     正确率按「命中率」呈现，与「未通过」的结论保持一致（口径与 web/games.js 的结算一致） */
+  if (pr.code === "CA-01" && cpt && +cpt.targets > 0) {
+    const hitRate = +cpt.hits / +cpt.targets;
+    if (hitRate < 0.5) {
+      const acc = Math.round(hitRate * 1000) / 1000;
+      jp = { ...jp, acc, accPct: Math.round(acc * 100), pass: false, excellent: false };
+    }
+  }
   let result = jp.pass ? (jp.excellent ? "优秀" : "通过") : "未通过";
   let adjust = "无";
   if (!plan.locked) {
@@ -1796,17 +1880,29 @@ app.post("/api/v1/train/result", auth, (req, res) => {
       if (streak >= 3) adjust = lv > 1 ? "降1关" : "保底第1关";
     }
   } else adjust = "医生锁定";
-  // 场次：与上一条记录间隔 ≤ SESSION_GAP_MIN 分钟视为同一次训练（连续做多个项目算 1 次）
-  const lastRec = db.prepare("SELECT session_id, created_at FROM train_record WHERE patient_id=? ORDER BY id DESC LIMIT 1").get(plan.patient_id);
+  /* 场次：与「同一方案」的上一条记录间隔 ≤ SESSION_GAP_MIN 分钟视为同一次训练
+     （连续做多个项目算 1 次）；换方案一律新开一场，避免跨方案共用 session_id */
+  const lastRec = db.prepare("SELECT session_id, created_at FROM train_record WHERE plan_id=? ORDER BY id DESC LIMIT 1").get(planId);
   const ts = now();
   const gapMin = lastRec ? Math.abs(new Date(ts.replace(" ", "T")) - new Date(String(lastRec.created_at).replace(" ", "T"))) / 60000 : Infinity;
   const sessionId = lastRec && lastRec.session_id && gapMin <= SESSION_GAP_MIN
     ? lastRec.session_id
     : "S" + ts.replace(/[-: ]/g, "") + require("crypto").randomBytes(3).toString("hex");
-  db.prepare("INSERT INTO train_record(plan_id,patient_id,program,level,duration_s,acc,avg_rt,hint_cnt,result,adjust,session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-    .run(planId, plan.patient_id, program, lv, durationS, jp.acc, jp.avgRt, jp.hinted, result, adjust, sessionId);
-  log(req.user, "训练结算", `${program} L${lv} ${result} ${jp.accPct}%`);
-  ok(res, { ...jp, result, adjust });
+  /* 「答对题数」统一由 trials 现算并落库：训练中 HUD、结算页、医生端明细三处同源 */
+  const totalCnt = Array.isArray(trials) ? trials.length : 0;
+  const correctCnt = Array.isArray(trials) ? trials.filter(t => t.correct).length : 0;
+  db.prepare("INSERT INTO train_record(plan_id,patient_id,program,level,duration_s,acc,avg_rt,hint_cnt,result,adjust,correct_cnt,total_cnt,session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run(planId, plan.patient_id, program, lv, durationS, jp.acc, jp.avgRt, jp.hinted, result, adjust, correctCnt, totalCnt, sessionId);
+  log(req.user, "训练结算", `${program} L${lv} ${result} ${jp.accPct}%（答对 ${correctCnt}/${totalCnt}）`);
+  /* 结算页要告诉患者「这是本周第 N 次、还差几次达标」——口径与任务页本周待办一致（同一方案内计数） */
+  const weekDone = db.prepare(`SELECT COUNT(DISTINCT session_id) c FROM train_record
+    WHERE plan_id=? AND DATE(created_at)>=DATE('now','localtime','-' ||
+      ((CAST(strftime('%w','now','localtime') AS INTEGER)+6)%7) || ' days')`).get(planId).c;
+  const weekTarget = plan.freq || 0;
+  ok(res, {
+    ...jp, result, adjust, correct: correctCnt, total: totalCnt,
+    week: { done: weekDone, target: weekTarget, left: Math.max(0, weekTarget - weekDone) },
+  });
 });
 
 // 统计
@@ -1874,13 +1970,11 @@ app.get("/api/v1/stats/patient/:id", auth, perm("doc:record"), (req, res) => {
     // 按项目聚合 + 逐次成绩序列
     const pm = {};
     const dayMap = {};
-    const sessSet = new Set();
     for (const r of recs) {
       const m = pm[r.program] || (pm[r.program] = { program: r.program, sessions: 0, accSum: 0, minutes: 0, maxLevel: 0, curLevel: 0, lastAt: "", points: [] });
       m.sessions++; m.accSum += r.acc; m.minutes += Math.round(r.duration_s / 60);
       m.maxLevel = Math.max(m.maxLevel, r.level); m.curLevel = r.level; m.lastAt = r.created_at;
       m.points.push({ d: r.created_at.slice(5, 10), acc: Math.round(r.acc * 100), level: r.level });
-      sessSet.add(r.session_id || r.created_at);
       const k = r.created_at.slice(0, 10);
       const dd = dayMap[k] || (dayMap[k] = { d: k, stamps: new Set(), minutes: 0 });
       dd.stamps.add(r.created_at); dd.minutes += Math.round(r.duration_s / 60);
@@ -1910,30 +2004,18 @@ app.get("/api/v1/stats/patient/:id", auth, perm("doc:record"), (req, res) => {
     const firstRec = recs.length ? recs[0].created_at.slice(0, 10) : "";
     const startAt = firstRec && anchor && firstRec < anchor ? firstRec : (anchor || firstRec);
     const weeks = Math.max(1, pl.weeks || 12);
-    const startMon = mondayOf(startAt || ymd(new Date()));
     const target = Math.max(1, pl.freq || 1);   // 每周应训练次数（一次训练含全部训练项）
-
-    // 周执行：按方案周期逐周铺满（含未训练的周，便于看出中断）
-    const weekMap = {};
-    for (const d of daily) {
-      const k = ymd(mondayOf(d.d));
-      const w = weekMap[k] || (weekMap[k] = { sessions: 0, minutes: 0 });
-      w.sessions += d.sessions; w.minutes += d.minutes;
-    }
-    const weekly = [];
-    for (let i = 0; i < weeks; i++) {
-      const k = ymd(new Date(startMon.getTime() + i * 7 * 86400000));
-      const w = weekMap[k] || { sessions: 0, minutes: 0 };
-      weekly.push({ week: k, sessions: w.sessions, minutes: w.minutes, target, rate: Math.min(100, Math.round((w.sessions / target) * 100)) });
-    }
-    const endAt = ymd(new Date(startMon.getTime() + weeks * 7 * 86400000 - 86400000));
-    const expectSessions = Math.max(1, weeks * (pl.freq || 1));
+    /* 周执行与依从性：与患者端「训练记录」共用同一套口径（见 adherenceOf） */
+    const adh = adherenceOf({ startAt, weeks, freq: pl.freq, recs, finishedAt: pl.finished_at });
+    const weekly = adh.weekly;
+    const endAt = YMD(new Date(mondayOfDate(startAt || YMD(new Date())).getTime() + weeks * 7 * 86400000 - 86400000));
 
     return {
       ...pl, items, itemsCount: items.length, startAt, endAt, weeks,
       progs, domains, daily, weekly, target,
-      doneSessions: sessSet.size, expectSessions,
-      progress: Math.min(100, Math.round((sessSet.size / expectSessions) * 100)),
+      doneSessions: adh.doneSessions, expectSessions: adh.dueSessions,
+      dueWeeks: adh.elapsedWeeks, okWeeks: adh.okWeeks, missWeeks: adh.missWeeks,
+      progress: adh.progress,
       lastAt: recs.length ? recs[recs.length - 1].created_at : "",
     };
   });
@@ -2048,24 +2130,73 @@ app.get("/api/v1/my/tasks", auth, (req, res) => {
   sweepExpiredPlans();
   const pid = req.user.refId;
   const paradigmTasks = [];
-  const plan = db.prepare("SELECT * FROM train_plan WHERE patient_id=? AND status='进行中' ORDER BY id DESC LIMIT 1").get(pid);
-  const planItems = [];
-  if (plan) {
-    for (const it of JSON.parse(plan.items)) {
+  /* 患者端可左右滑动查看历史方案：进行中排第一，其余按启用时间倒序 */
+  const planRows = db.prepare(`SELECT * FROM train_plan WHERE patient_id=?
+    ORDER BY (status='进行中') DESC, COALESCE(pushed_at,created_at) DESC, id DESC`).all(pid);
+  const buildPlan = (plan) => {
+    const items = [];
+    for (const it of JSON.parse(plan.items || "[]")) {
       const last = db.prepare("SELECT level,adjust FROM train_record WHERE plan_id=? AND program=? ORDER BY id DESC LIMIT 1").get(plan.id, it.program);
       let level = last ? last.level : (it.startLevel || 1);
       if (!plan.locked && last) {
         if (last.adjust === "跳升1关") level += 2; else if (last.adjust === "升1关") level += 1; else if (last.adjust === "降1关") level -= 1;
       }
       const pr = progByCode(it.program);
-      if (pr) planItems.push({ planId: plan.id, program: pr.code, name: pr.name, desc: pr.desc, icon: PARADIGM_ICON[pr.code] || "🎯", level: Math.max(1, Math.min(pr.levels.length, level)) });
+      if (pr) items.push({
+        planId: plan.id, program: pr.code, name: pr.name, domain: pr.domain, desc: pr.desc,
+        icon: PARADIGM_ICON[pr.code] || "🎯", level: Math.max(1, Math.min(pr.levels.length, level)),
+      });
     }
-  }
+    /* 疗程进度：起算日优先取 pushed_at，历史数据缺该字段时回退 created_at（与 sweepExpiredPlans 同口径）；
+       已完成的方案按结束时刻定格，不再随时间往前走 */
+    const weeks = plan.weeks || 12;
+    const start = String(plan.pushed_at || plan.created_at || "").slice(0, 10);
+    const finished = String(plan.finished_at || "").slice(0, 10);
+    const st = start ? new Date(start + "T00:00:00") : null;
+    const anchor = plan.status === "进行中" ? Date.now() : (finished ? new Date(finished + "T00:00:00").getTime() : Date.now());
+    const days = st && !isNaN(st.getTime()) ? Math.floor((anchor - st.getTime()) / 86400000) : 0;
+    return {
+      id: plan.id, status: plan.status, active: plan.status === "进行中",
+      weeks, weekNo: Math.min(weeks, Math.max(1, Math.floor(Math.max(0, days) / 7) + 1)),
+      freq: plan.freq || 0, minutes: plan.minutes || 0,
+      startedAt: start, finishedAt: finished || plan.finished_at || "",
+      itemCount: items.length, items,
+    };
+  };
+  const plans = planRows.map(buildPlan);
+  const plan = plans.find(p => p.active) || null;
+  const planItems = plan ? plan.items : [];
+  const planMeta = plan ? {
+    id: plan.id, weeks: plan.weeks, weekNo: plan.weekNo, freq: plan.freq,
+    minutes: plan.minutes, startedAt: plan.startedAt, itemCount: plan.itemCount,
+  } : null;
   // 本周场次进度：任务不按天分配，只按方案频次（freq 次/周）给出进度与达标提示，不锁训练
-  const weekDone = db.prepare(`SELECT COUNT(DISTINCT session_id) c FROM train_record
-    WHERE patient_id=? AND DATE(created_at)>=DATE('now','localtime','-' ||
-      ((CAST(strftime('%w','now','localtime') AS INTEGER)+6)%7) || ' days')`).get(pid).c;
-  ok(res, { paradigmTasks, planItems, week: { done: weekDone, target: plan ? (plan.freq || 0) : 0 } });
+  /* 只数「当前方案」的场次：换方案一律新开一场，不同方案的场次互不相加 */
+  const weekDone = plan ? db.prepare(`SELECT COUNT(DISTINCT session_id) c FROM train_record
+    WHERE plan_id=? AND DATE(created_at)>=DATE('now','localtime','-' ||
+      ((CAST(strftime('%w','now','localtime') AS INTEGER)+6)%7) || ' days')`).get(plan.id).c : 0;
+  const target = plan ? (plan.freq || 0) : 0;
+  const left = Math.max(0, target - weekDone);
+  /* 本周待办里的「建议接下来」：本周还没练的优先，其次本周练得少、更久没练的 */
+  let todo = [];
+  if (plan && left > 0 && planItems.length) {
+    const wk = db.prepare(`SELECT program, COUNT(DISTINCT session_id) c FROM train_record
+      WHERE plan_id=? AND DATE(created_at)>=DATE('now','localtime','-' ||
+        ((CAST(strftime('%w','now','localtime') AS INTEGER)+6)%7) || ' days') GROUP BY program`).all(plan.id);
+    const used = {}; wk.forEach(r => { used[r.program] = r.c; });
+    const lastMap = {};
+    db.prepare("SELECT program, MAX(created_at) t FROM train_record WHERE plan_id=? GROUP BY program").all(plan.id)
+      .forEach(r => { lastMap[r.program] = r.t || ""; });
+    todo = planItems.slice().sort((a, b) => {
+      const ua = used[a.program] || 0, ub = used[b.program] || 0;
+      if (ua !== ub) return ua - ub;
+      return String(lastMap[a.program] || "").localeCompare(String(lastMap[b.program] || ""));
+    }).slice(0, 2).map(x => ({ program: x.program, name: x.name, domain: x.domain, level: x.level }));
+  }
+  ok(res, {
+    paradigmTasks, planItems, plan: planMeta, plans,
+    week: { done: weekDone, target, left, todo, reached: target > 0 && weekDone >= target },
+  });
 });
 // 患者端：个人资料（本人或家属代操作）
 app.get("/api/v1/my/profile", auth, (req, res) => {
@@ -2087,24 +2218,85 @@ app.get("/api/v1/my/profile", auth, (req, res) => {
 app.get("/api/v1/my/records", auth, (req, res) => {
   if (!isPatientSide(req.user.role)) return bad(res, 403, "仅患者账号");
   const pid = req.user.refId;
-  const size = Math.min(+req.query.size || 20, 100);
+  const size = Math.min(+req.query.size || 20, 500);
   const page = Math.max(+req.query.page || 1, 1);
   let where = "WHERE patient_id=?", args = [pid];
+  if (req.query.plan) { where += " AND plan_id=?"; args.push(+req.query.plan); }
   if (req.query.from) { where += " AND DATE(created_at)>=?"; args.push(req.query.from); }
   if (req.query.to) { where += " AND DATE(created_at)<=?"; args.push(req.query.to); }
   const total = db.prepare(`SELECT COUNT(*) c FROM train_record ${where}`).get(...args).c;
-  const rows = db.prepare(`SELECT program,level,duration_s,acc,result,adjust,created_at
+  /* session_id 一并下发：患者端按「每次训练」分割明细，同一场次的多项目合成一块 */
+  const rows = db.prepare(`SELECT plan_id planId,program,level,duration_s,acc,result,adjust,correct_cnt correctCnt,total_cnt totalCnt,created_at,session_id sessionId
     FROM train_record ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`).all(...args, size, (page - 1) * size);
-  // 本周完成次数（周一为起点）与方案要求频次
-  const week = db.prepare(`SELECT COUNT(DISTINCT session_id) c FROM train_record
-    WHERE patient_id=? AND DATE(created_at)>=DATE('now','localtime','-' ||
-      ((CAST(strftime('%w','now','localtime') AS INTEGER)+6)%7) || ' days')`).get(pid).c;
-  const plan = db.prepare("SELECT freq,weeks FROM train_plan WHERE patient_id=? AND status='进行中' ORDER BY id DESC LIMIT 1").get(pid);
+  // 本周完成次数（周一为起点，只数当前方案的场次）与方案要求频次
+  const plan = db.prepare("SELECT id,freq,weeks FROM train_plan WHERE patient_id=? AND status='进行中' ORDER BY id DESC LIMIT 1").get(pid);
+  const week = plan ? db.prepare(`SELECT COUNT(DISTINCT session_id) c FROM train_record
+    WHERE plan_id=? AND DATE(created_at)>=DATE('now','localtime','-' ||
+      ((CAST(strftime('%w','now','localtime') AS INTEGER)+6)%7) || ' days')`).get(plan.id).c : 0;
   const assessCount = db.prepare("SELECT COUNT(*) c FROM assess_record WHERE patient_id=? AND status='已完成'").get(pid).c;
   const lastAssess = db.prepare("SELECT MAX(created_at) t FROM report WHERE patient_id=?").get(pid).t || "";
   // 累计口径：场次（一次训练含多个项目算 1 场）与项次分开给，避免「次」混用
   const sessions = db.prepare("SELECT COUNT(DISTINCT session_id) c FROM train_record WHERE patient_id=?").get(pid).c;
   ok(res, { rows, total, sessions, week: { done: week, target: plan ? plan.freq : 0 }, assessCount, lastAssessAt: lastAssess });
+});
+// 患者端：训练记录（我的 → 训练记录），按「周期」统计而非全量累计
+// 周期口径：医生每下发一次训练方案 = 一个周期；周期内场次按 session_id 去重，项次与时长累加
+app.get("/api/v1/my/train-summary", auth, (req, res) => {
+  if (!isPatientSide(req.user.role)) return bad(res, 403, "仅患者账号");
+  const pid = req.user.refId;
+  sweepExpiredPlans();
+  const plans = db.prepare(`SELECT id,status,weeks,freq,minutes,pushed_at,created_at,finished_at
+    FROM train_plan WHERE patient_id=? ORDER BY COALESCE(pushed_at,created_at) ASC, id ASC`).all(pid);
+  /* 训练流水一次性取出，按方案分桶后再算「每周几次」，避免每条周期都扫全表 */
+  const recs = db.prepare("SELECT id,plan_id,session_id,created_at,duration_s FROM train_record WHERE patient_id=?").all(pid);
+  const planIds = new Set(plans.map(p => p.id));
+  const byPlan = {};
+  for (const r of recs) {
+    if (!planIds.has(r.plan_id)) continue;
+    (byPlan[r.plan_id] = byPlan[r.plan_id] || []).push(r);
+  }
+  const periods = plans.map((p, i) => {
+    const g = db.prepare(`SELECT COUNT(*) items, COALESCE(SUM(duration_s),0) secs,
+        COUNT(DISTINCT DATE(created_at)) days, MAX(created_at) lastAt
+      FROM train_record WHERE plan_id=?`).get(p.id);
+    const list = byPlan[p.id] || [];
+    const finished = String(p.finished_at || "").slice(0, 10);
+    const anchor = String(p.pushed_at || p.created_at || "").slice(0, 10);
+    const firstRec = list.length ? String(list[0].created_at || "").slice(0, 10) : "";
+    /* 起点与医生端一致：取「推送/创建」与首次训练的较早者 */
+    const start = firstRec && anchor && firstRec < anchor ? firstRec : (anchor || firstRec);
+    const weeks = p.weeks || 12;
+    const freq = p.freq || 0;
+    /* 依从性四项与医生端共用 adherenceOf，避免同一位患者两处数字打架 */
+    const adh = adherenceOf({ startAt: start, weeks, freq, recs: list, finishedAt: finished });
+    const st = start ? new Date(start + "T00:00:00") : null;
+    const ref = finished ? new Date(finished + "T00:00:00").getTime() : Date.now();
+    const days = st && !isNaN(st.getTime()) ? Math.floor((ref - st.getTime()) / 86400000) : 0;
+    const weekNo = Math.min(weeks, Math.max(1, Math.floor(Math.max(0, days) / 7) + 1));
+    return {
+      seq: i + 1, planId: p.id, status: p.status, active: p.status === "进行中",
+      weeks, weekNo, elapsedWeeks: adh.elapsedWeeks,
+      freq, minutes: p.minutes || 0,
+      startedAt: start, finishedAt: finished,
+      dueSessions: adh.dueSessions,
+      sessions: adh.doneSessions, items: g.items, usedMinutes: Math.round(g.secs / 60),
+      achievedWeeks: adh.okWeeks,
+      interruptedWeeks: adh.missWeeks,
+      trainDays: g.days, lastAt: g.lastAt || "",
+    };
+  });
+  /* 方案已删除的历史记录（理论上不会有）单独归一条，避免统计漏数 */
+  const orphan = db.prepare(`SELECT COUNT(*) items, COUNT(DISTINCT session_id) sessions,
+      COALESCE(SUM(duration_s),0) secs, MAX(created_at) lastAt
+    FROM train_record WHERE patient_id=? AND plan_id NOT IN (SELECT id FROM train_plan)`).get(pid);
+  ok(res, {
+    periods: periods.reverse(),   // 新周期在前
+    orphan: orphan.items ? {
+      seq: periods.length + 1, status: "已结束", active: false,
+      sessions: orphan.sessions, items: orphan.items,
+      usedMinutes: Math.round(orphan.secs / 60), lastAt: orphan.lastAt || "",
+    } : null,
+  });
 });
 // 患者端：非诊断性摘要（不输出量表得分、分档与结论文字）
 app.get("/api/v1/my/report", auth, (req, res) => {
@@ -2191,18 +2383,15 @@ app.get("/api/v1/admin/assess", auth, perm("admin:data"), (req, res) => {
 
 // 管理端：单次评估的项目与结果明细（只读）
 app.get("/api/v1/admin/assess/:id", auth, perm("admin:data"), (req, res) => {
-  const rec = db.prepare(`SELECT r.id,r.plan_name,r.started_at,r.finished_at,p.name patient_name,
-      u.real_name doctor_name
+  const rec = db.prepare(`SELECT r.id,r.patient_id,r.plan_name,r.started_at,r.finished_at,p.name patient_name,
+      p.education,p.birth_date,u.real_name doctor_name
     FROM assess_record r JOIN patient p ON p.id=r.patient_id LEFT JOIN sys_user u ON u.id=r.doctor_id
     WHERE r.id=? AND r.status='已完成'`).get(req.params.id);
   if (!rec) return bad(res, 404, "评估记录不存在或尚未完成");
-  const items = db.prepare("SELECT code,kind,name,payload FROM assess_detail WHERE record_id=? ORDER BY id").all(rec.id)
-    .map(d => {
-      let p = {};
-      try { p = JSON.parse(d.payload || "{}") || {}; } catch (e) { p = {}; }
-      return { code: d.code, kind: d.kind, name: d.name, payload: p };
-    });
-  ok(res, { record: rec, items });
+  /* 明细与医生端报告同源（chartOfRecord）：量表给得分/满分/参考分界，
+     范式按各自计分维度现算指标，避免管理端出现另一套口径 */
+  const chart = chartOfRecord(db, rec.id, rec);
+  ok(res, { record: rec, chart });
 });
 
 // 管理端数据页：训练明细（只读，支持多维筛选与分页）

@@ -7,12 +7,70 @@ window.Games = (function () {
   const alive = (id) => id === seq;
   const stage = (inner) => pad(HUD() + `<div class="pcard center" style="min-height:330px">${inner}</div>`);
   const finish = () => {
+    if (window.__hsFinishing) return;
+    window.__hsFinishing = true;
     const secs = Math.round((Date.now() - TRAIN.startAt) / 1000);
-    API.post("/train/result", { planId: TRAIN.planId, program: TRAIN.program, level: TRAIN.level, durationS: secs, trials: TRAIN.trials })
+    API.post("/train/result", { planId: TRAIN.planId, program: TRAIN.program, level: TRAIN.level, durationS: secs, trials: TRAIN.trials, cpt: window.__cptStat })
       .then(r => settleView(r)).catch(e => toast(e.message, false));
   };
-  const T = (ms, fn, id) => setTimeout(() => { if (alive(id)) fn(); }, ms);
-  const IV = (ms, fn, id) => setInterval(() => { if (!alive(id)) { return; } fn(); }, ms);
+
+  /* —— 暂停（患者端「休息」）——
+     要求：休息 = 暂停，不是退出；回来后从当前这一关接着练，进度与计时都不丢。
+     引擎里所有延时都走 T/IV，所有限时都建立在 Date.now() 的绝对时间戳上（endAt = now + dur），
+     所以暂停要做两件事：
+       1) 挂起 T 定时器（记下剩余时间，恢复时按剩余时间重排），IV 的 tick 在暂停期间直接跳过；
+       2) 给 Date.now / performance.now 加一个累计偏移，让休息期间「虚拟时间」停住 ——
+          否则休息 2 分钟回来，endAt 早已过期，一恢复就直接判未通过。
+     偏移只在暂停期间生效，恢复时把停住的那段补进偏移，之后时间轴连续（休息时长也不计入 durationS）。 */
+  let paused = false;
+  const pending = new Set();          // 待触发的 T 定时器
+  const realNow = Date.now.bind(Date);
+  const realPerf = performance.now.bind(performance);
+  let skew = 0, skewPerf = 0, frozenAt = 0, frozenPerf = 0;
+  try { Date.now = () => (paused ? frozenAt : realNow() - skew); } catch (e) {}
+  try { performance.now = () => (paused ? frozenPerf : realPerf() - skewPerf); } catch (e) {}
+
+  const T = (ms, fn, id) => {
+    const rec = { fn, id, left: ms, t0: realNow(), h: null };
+    rec.h = setTimeout(() => { pending.delete(rec); if (alive(rec.id)) rec.fn(); }, ms);
+    pending.add(rec);
+    return rec;
+  };
+  /* IV 不挂起（引擎会拿返回的 handle 调 clearInterval），暂停期间只是不触发 tick */
+  const IV = (ms, fn, id) => setInterval(() => { if (paused || !alive(id)) return; fn(); }, ms);
+
+  function pause() {
+    if (paused) return;
+    paused = true;
+    frozenAt = realNow() - skew;
+    frozenPerf = realPerf() - skewPerf;
+    const t = realNow();
+    for (const rec of pending) {
+      if (rec.h) { clearTimeout(rec.h); rec.h = null; }
+      rec.left = Math.max(0, rec.left - (t - rec.t0));   // 已等待的部分扣掉，只留剩余
+    }
+  }
+  function resume() {
+    if (!paused) return;
+    paused = false;
+    skew = realNow() - frozenAt;        // 虚拟时间从暂停点接着走
+    skewPerf = realPerf() - frozenPerf;
+    const t = realNow();
+    for (const rec of pending) {
+      if (rec.h) continue;
+      rec.t0 = t;
+      rec.h = setTimeout(() => { pending.delete(rec); if (alive(rec.id)) rec.fn(); }, rec.left);
+    }
+  }
+  /* 结束本轮（返回任务清单）：先恢复时钟，再让旧定时器全部失效；
+     时钟偏移归零，本轮结束后 Date.now 回到真实时间（没有计时逻辑再依赖它） */
+  function stop() {
+    resume();
+    seq++;
+    pending.clear();
+    skew = 0; skewPerf = 0;
+  }
+
   const beep = (() => {
     let ac = null;
     return (times = 1) => {
@@ -32,8 +90,8 @@ window.Games = (function () {
   const GOAL = {
     "CA-01": "屏幕依次出现图案，看到 🐱 就快速点击按钮，其他图案不要点；高关卡会出现双目标与计数副任务。",
     "CA-02": "在干扰物中找出全部目标图案并逐个点击，越快越好，注意限时。",
-    "CA-03": "先比较左边数字与右边数字谁大，再回答刚才出现了几个声音/彩点，两题都要答对。",
-    "CA-04": "按当前规则对数字作答：奇偶 / 大小(50) / 比5。规则会切换，低关卡有线索提示，高关卡凭记忆。",
+    "CA-03": "先比较左边数字与右边数字谁大，再回答刚才响了几声提示音，两题都要答对。",
+    "CA-04": "按当前规则对数字作答（单选）：奇偶 / 大小（和 50 比）。规则会切换，各关均显示当前规则，高关提示弱化。",
     "EX-01": "按【文字的颜色】选择按钮，不要按字的意思；不一致比例与限时随关卡提高。",
     "EX-02": "按顺序点击节点连线：A型数字顺序，B型数字-汉字交替；限时内完成，点错会扣分。",
     "EX-03": "点击木桩选中顶部彩球，再点目标木桩移动；把布局摆成目标样子，步数越少越好。",
@@ -42,8 +100,8 @@ window.Games = (function () {
     "LM-02": "听词表→回忆输入→干扰→延迟回忆（→再认），逐关加长词表与延迟。",
     "LM-03": "先记住图案位置，延迟后点击两张相同图案的卡片完成配对。",
     "LM-04": "按购物清单在货架中找齐商品；【稍后执行】的商品要在清单找完后再点。",
-    "LA-01": "说出/输入图片名称；可按当前关卡的提示政策求助（语义→首字）。",
-    "LA-02": "限时说出规定类别的词语，由工作人员协助输入，词库自动校验。",
+    "LA-01": "说出图片名称（语音口述或手动输入）。",
+    "LA-02": "限时说出规定类别的词语，支持语音口述或手动输入，词库自动校验。",
     "LA-03": "按题目类型作答：词图配对 / 近义 / 反义 / 找不同类 / 抽象词。",
     "LA-04": "听语音指令后按顺序点击屏上的物品；注意“不要点…”的条件。",
     "VP-01": "图形辨别：完全一样吗？缺了哪一块？重叠图形有几种？",
@@ -59,61 +117,112 @@ window.Games = (function () {
   /* ================= 各方案引擎 ================= */
   const E = {};
 
-  /* —— CA-01 信号捕捉（stream · CPT）—— */
+  /* —— CA-01 信号捕捉（stream · CPT）——
+     计分口径：目标出现并点击＝命中；目标出现未点＝漏报；干扰出现未点＝正确抑制（计对）；干扰出现点击＝错报。
+     每关固定 30 个刺激（与其它方案「固定轮次」一致），满 30 个或到达时长上限即结算。 */
   E["CA-01"] = (P) => {
     const id = seq;
     const pool = ["🐶", "🐰", "🦊", "🐻", "🐼", "🐸"];
     const targets = P.dual ? ["🐱", "🐶"] : ["🐱"];
-    const distract = pool.slice(0, Math.max(1, P.distr));
+    /* 干扰池剔除目标图案，杜绝同一图案既是目标又是干扰的歧义 */
+    const distract = pool.filter(function (x) { return targets.indexOf(x) < 0; }).slice(0, Math.max(1, P.distr));
+    const CAP = 30;
+    const cpt = { targets: 0, hits: 0, fa: 0 };
+    const isi = P.isi || 1200;
     const endAt = Date.now() + (P.dur || 180) * 1000;
-    let subCount = 0, subAnswered = 0, subRight = 0;
+    let shown = 0;
+
+    const syncHUD = () => {
+      const n = TRAIN.trials.filter(t => t.correct).length;
+      const s = $("#score"), st = $("#star");
+      if (s) s.textContent = n;
+      if (st) st.textContent = n;
+    };
+
     const step = () => {
       if (!alive(id)) return;
-      if (Date.now() >= endAt) return finish();
+      if (shown >= CAP || Date.now() >= endAt) return finish();
+      shown++;
       const isT = Math.random() < (P.ratio || 0.25);
       const stim = isT ? rnd(targets) : rnd(distract);
-      const dualNow = P.dual && Math.random() < 0.18;
-      if (dualNow) { subCount = Math.floor(Math.random() * 4) + 1; subAnswered = 0; }
-      stage(`<div class="playtip">看到 ${targets.join(" ")} 就点【目标】；其他不要点${P.dual ? "；出现彩色边框时记住闪烁次数" : ""}</div>
-        <div class="stim" id="sg" style="${dualNow ? "box-shadow:0 0 0 6px #f59e08" : ""}">${stim}</div>
+      if (isT) cpt.targets++;
+      window.__cptStat = cpt;
+      const dualNow = !!P.dual && shown % 6 === 0;
+      const flashes = dualNow ? Math.floor(Math.random() * 3) + 2 : 0;
+      // 副任务刺激留出闪烁时间，避免患者反应过快时没看完就进入作答
+      const win = dualNow ? Math.max(isi, flashes * 2 * 420 + 700) : isi;
+      window.__hsSetAnswer((isT ? '应点击【目标】（当前是目标 ' + stim + '）' : '不要点（当前是干扰 ' + stim + '）') + (dualNow ? '；副任务应答 ' + flashes + ' 声' : ''));
+
+      stage(`<div class="playtip">看到 ${targets.join(" ")} 就点【目标】；其他图案不要点${dualNow ? "；边框闪烁后回答次数" : ""}</div>
+        <div class="stim" id="sg">${stim}</div>
         <button class="pbtn primary xl" id="hit" style="max-width:320px">目 标</button>
-        <div class="muted" id="subq"></div>`);
-      setPad( TRAIN.session.name, `　剩余 ${Math.ceil((endAt - Date.now()) / 1000)}s`);
+        <div class="muted" id="fb">第 ${shown} / ${CAP} 个</div>`);
+      setPad("🎯 " + TRAIN.session.name, `　第 ${shown} / ${CAP} 个`);
+      syncHUD();
+
+      let answered = false, subDone = false;
       const t0 = performance.now();
-      let done = false;
-      $("#hit").onclick = () => {
-        if (done) return; done = true;
-        recordTrial(isT, performance.now() - t0);
-        if (dualNow && subAnswered === 0) { subAnswered = 1; subRight += subCount >= 1 ? 0 : 0; }
-        $("#sg").style.background = isT ? "#dcfce7" : "#fee2e2";
-        T(200, step, id);
+      const settle = (correct, rt, miss, tag) => {
+        answered = true;
+        recordTrial(correct, rt, miss);
+        syncHUD();
+        const el = $("#sg"), fb = $("#fb");
+        if (el) { el.style.boxShadow = "none"; el.style.background = correct ? "#dcfce7" : "#fee2e2"; el.style.borderColor = correct ? "#22c55e" : "#ef4444"; }
+        if (fb) { fb.textContent = tag; fb.style.color = correct ? "#15803d" : "#b91c1c"; }
       };
-      // 副任务：双关卡下随机出现的彩点计数（刺激后作答）
-      if (dualNow) {
-        let flashes = 0;
-        const iv = IV(420, () => {
-          flashes++;
-          if (flashes > subCount) { clearInterval(iv); if (alive(id)) askSub(); }
-        }, id);
-      }
-      T((P.isi || 1200), () => {
-        if (!done) { recordTrial(false, P.isi || 1200, true); }
-        if (dualNow && subAnswered === 0) askSub(true);
-        else T(150, step, id);
-      }, id);
-      function askSub(timeout) {
-        const el = $("#subq"); if (!el) return;
-        el.innerHTML = `<div class="playtip">刚才边框闪烁了几次？</div><div class="row" style="justify-content:center" id="sp"></div>`;
+
+      const askSub = () => {
+        if (!alive(id) || subDone) return;
+        subDone = true;
+        stage(`<div class="playtip">刚才边框闪烁了几次？</div>
+          <div class="row" id="sp"></div>
+          <div class="muted">选择后继续下一题</div>`);
+        setPad("🎯 " + TRAIN.session.name, `　第 ${shown} / ${CAP} 个 · 副任务`);
+        window.__hsSetAnswer('刚才边框闪烁了 ' + flashes + ' 次');
+        syncHUD();
+        let done = false;
+        const answer = (ok) => {
+          if (done || !alive(id)) return;
+          done = true;
+          recordTrial(ok, performance.now() - t0, false);
+          syncHUD();
+          T(220, step, id);
+        };
         $("#sp").innerHTML = [1, 2, 3, 4, 5].map(n => `<button class="pbtn sm" data-n="${n}">${n}</button>`).join("");
-        $("#sp").querySelectorAll("[data-n]").forEach(b => b.onclick = () => {
-          recordTrial(+b.dataset.n === subCount, 1000);
-          el.innerHTML = ""; T(150, step, id);
-        });
+        $("#sp").querySelectorAll("[data-n]").forEach(b => { b.onclick = () => answer(+b.dataset.n === flashes); });
+        T(8000, () => answer(false), id);
+      };
+
+      $("#hit").onclick = () => {
+        if (answered) return;
+        if (dualNow && ivRef) clearInterval(ivRef);
+        if (isT) cpt.hits++; else cpt.fa++;
+        settle(isT, performance.now() - t0, false, isT ? "✓ 命中目标" : "✗ 这是干扰图案");
+        T(dualNow ? 320 : 260, dualNow ? askSub : step, id);
+      };
+
+      // 闪烁：亮 → 灭 计一次，共 flashes 次
+      let ivRef = null;
+      if (dualNow) {
+        let k = 0;
+        const iv = IV(420, () => {
+          const el = $("#sg");
+          if (el) el.style.boxShadow = (k % 2 === 0) ? "0 0 0 9px #f59e0b" : "none";
+          k++;
+          if (k >= flashes * 2) clearInterval(iv);
+        }, id);
+        ivRef = iv;
       }
+
+      T(win, () => {
+        if (!alive(id) || answered) return;
+        if (dualNow && ivRef) clearInterval(ivRef);
+        settle(!isT, win, isT, isT ? "✗ 漏报目标" : "✓ 正确抑制");
+        T(dualNow ? 320 : 260, dualNow ? askSub : step, id);
+      }, id);
     };
     step();
   };
-
   /* —— CA-02 目标搜索（grid）—— */
   E["CA-02"] = (P) => {
     const id = seq;
@@ -129,19 +238,22 @@ window.Games = (function () {
       stage(`<div class="playtip">找出全部 <b style="font-size:22px">${target}</b>（共 ${Math.min(P.targets, P.n)} 个）${P.tl ? " · 限时 " + P.tl + " 秒" : ""}</div>
         <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:8px;max-width:520px" id="g"></div>
         <div class="muted" id="pr">第 ${b}/${boards} 板 · 已找到 0</div>`);
-      setPad( TRAIN.session.name, `　第 ${b}/${boards} 板`);
+      setPad("🎯 " + TRAIN.session.name, `　第 ${b}/${boards} 板`);
+      window.__hsSetAnswer('点击全部 ' + target + '（共 ' + Math.min(P.targets, P.n) + ' 个）');
       const t0 = performance.now();
+      let done = false;
       $("#g").innerHTML = cells.map((c, i) => `<button class="pbtn sm" style="font-size:26px;padding:10px" data-i="${i}">${c.e}</button>`).join("");
       $("#g").querySelectorAll("[data-i]").forEach(btn => btn.onclick = () => {
+        if (done) return;
         const c = cells[+btn.dataset.i];
         if (c.isT && !btn.disabled) {
           found++; btn.disabled = true; btn.style.opacity = .3;
           recordTrial(true, performance.now() - t0);
           $("#pr").textContent = `第 ${b}/${boards} 板 · 已找到 ${found}`;
-          if (found >= Math.min(P.targets, P.n)) { found = 0; T(400, build, id); }
+          if (found >= Math.min(P.targets, P.n)) { found = 0; done = true; T(400, build, id); }
         } else if (!btn.disabled) { miss++; recordTrial(false, performance.now() - t0); btn.style.background = "#fee2e2"; T(250, () => btn.style.background = "", id); }
       });
-      if (P.tl) T(P.tl * 1000, () => { if ($("#g")) { toast("时间到", false); found = 0; build(); } }, id);
+      if (P.tl) T(P.tl * 1000, () => { if (!done && alive(id)) { done = true; toast("时间到", false); found = 0; build(); } }, id);
     };
     build();
   };
@@ -149,29 +261,41 @@ window.Games = (function () {
   /* —— CA-03 一心二用（双任务）—— */
   E["CA-03"] = (P) => {
     const id = seq;
+    const CAP = 8; /* 每关固定 8 题，与训练方案说明一致 */
+    let shown = 0;
     const dur = (P.dur || 240) * 1000, endAt = Date.now() + dur;
+    T(dur, () => { if (alive(id)) finish(); }, id); /* 独立超时兜底：即使停止作答也能结算 */
     const step = () => {
       if (!alive(id)) return;
-      if (Date.now() >= endAt) return finish();
-      const a = Math.floor(Math.random() * 90) + 5, b2 = Math.floor(Math.random() * 90) + 5;
-      const beeps = Math.floor(Math.random() * 3) + (P.dual >= 3 ? 2 : 1);
+      if (shown >= CAP || Date.now() >= endAt) return finish(); /* 做满 8 题即结算 */
+      shown++;
+      const a = Math.floor(Math.random() * 90) + 5;
+      let b2 = Math.floor(Math.random() * 90) + 5;
+      while (b2 === a) b2 = Math.floor(Math.random() * 90) + 5; /* 排除两数相等：相等时"哪个大"无解且两个选项文本相同 */
+      const beeps = Math.floor(Math.random() * (P.dual || 3)) + 1; /* 计数 1~dual 声，随关卡从 1 递增到 5 */
       stage(`<div class="playtip">第一步：左边和右边哪个大？</div>
         <div class="stim">${a} <span style="font-size:28px;color:#94a3b8">vs</span> ${b2}</div>
         <div class="row" style="justify-content:center" id="cmp"></div>
         <div id="sec" style="display:none"><div class="playtip">第二步：刚才响了几声？</div>
         <div class="row" style="justify-content:center" id="sp"></div></div>`);
-      setPad( TRAIN.session.name, `　剩余 ${Math.ceil((endAt - Date.now()) / 1000)}s`);
+      setPad("🎯 " + TRAIN.session.name + `　第 ${shown}/${CAP} 题 · 剩余 ${Math.ceil((endAt - Date.now()) / 1000)}s`);
       beep(beeps);
       const t0 = performance.now();
+      let answered = false;
       const right = a > b2 ? `${a}大` : `${b2}大`;
+      window.__hsSetAnswer('第一步：' + right + '；第二步：响了 ' + beeps + ' 声');
       $("#cmp").innerHTML = [`${a}大`, `${b2}大`].map(x => `<button class="pbtn" data-v="${x}">${x}</button>`).join("");
       $("#cmp").querySelectorAll("[data-v]").forEach(btn => btn.onclick = () => {
+        if (answered) return; answered = true;
         const mainOK = btn.dataset.v === right;
+        $("#cmp").querySelectorAll("button").forEach(x => x.disabled = true);
         $("#cmp").style.display = "none"; $("#sec").style.display = "block";
         $("#sp").innerHTML = [1, 2, 3, 4, 5].map(n => `<button class="pbtn sm" data-n="${n}">${n}声</button>`).join("");
         $("#sp").querySelectorAll("[data-n]").forEach(b3 => b3.onclick = () => {
+          if (b3.disabled) return;
+          $("#sp").querySelectorAll("button").forEach(x => x.disabled = true);
           recordTrial(mainOK && +b3.dataset.n === beeps, performance.now() - t0);
-          T(200, step, id);
+          T(P.isi || 200, step, id); /* 刺激间隔随关卡从 3000ms 缩短到 1200ms */
         });
       });
     };
@@ -181,25 +305,44 @@ window.Games = (function () {
   /* —— CA-04 快速切换（stream · 任务转换）—— */
   E["CA-04"] = (P) => {
     const id = seq;
+    const CAP = 12; /* 每关固定 12 题，与训练方案说明一致 */
+    let shown = 0;
     const dur = (P.dur || 240) * 1000, endAt = Date.now() + dur;
-    const RULES = P.rules === 3 ? ["奇偶", "大小", "比5"] : ["奇偶", "大小"];
+    T(dur, () => { if (alive(id)) finish(); }, id); /* 独立超时兜底 */
+    const RULES = ["奇偶", "大小"]; /* 全关统一两套规则：奇偶 / 大小(和 50 比)，删除原「比5」 */
     let rule = rnd(RULES), since = 0;
-    const OPTS = { "奇偶": ["奇数", "偶数"], "大小": ["大于50", "小于50"], "比5": ["大于5", "小于5"] };
-    const judge = (n, r) => r === "奇偶" ? (n % 2 ? "奇数" : "偶数") : r === "大小" ? (n > 50 ? "大于50" : "小于50") : (n > 5 ? "大于5" : "小于5");
+    const OPTS = { "奇偶": ["奇数", "偶数"], "大小": ["大于50", "小于50"] };
+    const judge = (n, r) => r === "奇偶" ? (n % 2 ? "奇数" : "偶数") : (n > 50 ? "大于50" : "小于50");
     const step = () => {
       if (!alive(id)) return;
-      if (Date.now() >= endAt) return finish();
+      if (shown >= CAP || Date.now() >= endAt) return finish(); /* 做满 12 题即结算 */
+      shown++;
       since++;
       if (P.switch === 1 || since >= (P.switch || 5)) { rule = rnd(RULES); since = 0; }
       const n = Math.floor(Math.random() * 99) + 1;
       const right = judge(n, rule);
+      window.__hsSetAnswer('当前规则【' + rule + '】，答案：' + right);
       const buttons = P.cue ? OPTS[rule] : Object.values(OPTS).flat();
-      stage(`<div class="playtip">当前规则：${P.cue === 1 ? `<b style="color:#0e9f6e">${rule}</b>` : P.cue === 2 ? `<b style="color:#d97706">线索已弱化，注意判断</b>` : "<b style='color:#dc2626'>无线索，凭记忆判断</b>"}</div>
-        <div class="stim">${n}</div><div class="row" style="justify-content:center;flex-wrap:wrap" id="bs"></div>`);
-      setPad( TRAIN.session.name, `　剩余 ${Math.ceil((endAt - Date.now()) / 1000)}s`);
+      const ruleTip = P.cue === 1
+        ? `<b style="color:#0e9f6e;font-size:22px">${rule}</b>`
+        : P.cue === 2
+        ? `<b style="color:#d97706;font-size:18px">${rule}</b>`
+        : `<b style="color:#64748b;font-size:16px">${rule}</b>`;
+      stage(`<div class="playtip">当前规则：${ruleTip} <span style="color:#999;font-size:12px">（单选）</span></div>
+        <div class="stim">${n}</div><div class="row" style="justify-content:center;flex-wrap:wrap;gap:14px" id="bs"></div>`);
+      setPad("🎯 " + TRAIN.session.name, `　第 ${shown}/${CAP} 题 · 剩余 ${Math.ceil((endAt - Date.now()) / 1000)}s`);
       const t0 = performance.now();
       let done = false;
-      $("#bs").innerHTML = buttons.map(o => `<button class="pbtn" data-v="${o}">${o}</button>`).join("");
+      if (P.cue) {
+        $("#bs").innerHTML = buttons.map(o => `<button class="pbtn" data-v="${o}">${o}</button>`).join("");
+      } else {
+        const groupStyle = [
+          { bg: "#eff6ff", bd: "#93c5fd", opts: OPTS["奇偶"] },
+          { bg: "#f5f3ff", bd: "#c4b5fd", opts: OPTS["大小"] }
+        ];
+        $("#bs").innerHTML = groupStyle.map(g =>
+          `<div class="row" style="gap:8px">${g.opts.map(o => `<button class="pbtn" data-v="${o}" style="background:${g.bg};border-color:${g.bd}">${o}</button>`).join("")}</div>`).join("");
+      }
       $("#bs").querySelectorAll("[data-v]").forEach(btn => btn.onclick = () => {
         if (done) return; done = true;
         recordTrial(btn.dataset.v === right, performance.now() - t0);
@@ -214,18 +357,24 @@ window.Games = (function () {
   E["EX-01"] = (P) => {
     const id = seq;
     const colors = [["红", "#dc2626"], ["蓝", "#2563eb"], ["绿", "#16a34a"], ["黄", "#d97706"]];
+    const CAP = 12; /* 每关固定 12 题，与训练方案说明一致 */
+    let shown = 0;
     const dur = (P.dur || 240) * 1000, endAt = Date.now() + dur;
+    T(dur, () => { if (alive(id)) finish(); }, id); /* 独立超时兜底：即使停止作答也能结算 */
     const step = () => {
       if (!alive(id)) return;
-      if (Date.now() >= endAt) return finish();
+      if (shown >= CAP || Date.now() >= endAt) return finish(); /* 做满 12 题即结算 */
+      shown++;
       const word = rnd(colors)[0];
       const incong = Math.random() < (P.inc || 0);
       const ink = incong ? rnd(colors.filter(c => c[0] !== word))[1] : colors.find(c => c[0] === word)[1];
+      window.__hsSetAnswer('按文字颜色选【' + (colors.find(c => c[1] === ink) || ['?'])[0] + '】（不是字的意思）');
       const noise = P.extra === "视觉干扰" ? `<div style="position:absolute;inset:0;pointer-events:none;opacity:.25">${Array.from({ length: 14 }, () => `<span style="position:absolute;left:${Math.random() * 90}%;top:${Math.random() * 90}%;color:${rnd(colors)[1]};font-size:22px">${rnd(["■", "●", "▲"])}</span>`).join("")}</div>` : "";
       stage(`<div class="playtip">按【文字的颜色】选择，不要按字的意思${P.extra ? "（" + P.extra + "）" : ""}</div>
         <div style="position:relative;width:100%"><div class="stim" style="color:${ink}">${word}</div>${noise}</div>
-        <div class="row" style="justify-content:center" id="bs"></div>`);
-      setPad( TRAIN.session.name, `　剩余 ${Math.ceil((endAt - Date.now()) / 1000)}s`);
+        <div class="row" style="justify-content:center" id="bs"></div>
+        <div class="muted" id="pg">第 ${shown} / ${CAP} 题</div>`);
+      setPad("🎯 " + TRAIN.session.name, `　第 ${shown}/${CAP} 题 · 剩余 ${Math.ceil((endAt - Date.now()) / 1000)}s`);
       const t0 = performance.now();
       let done = false;
       $("#bs").innerHTML = colors.map(c => `<button class="colorbtn" style="background:${c[1]}" data-c="${c[1]}">${c[0]}</button>`).join("");
@@ -251,23 +400,93 @@ window.Games = (function () {
       const part = parts[pi];
       const n = Math.min(P.n, 20);
       const labels = part === "A" ? Array.from({ length: n }, (_, i) => String(i + 1))
-        : Array.from({ length: n }, (_, i) => i % 2 === 0 ? String(i / 2 + 1) : "甲乙丙丁戊己庚辛"[Math.floor(i / 2)]);
+        : Array.from({ length: n }, (_, i) => i % 2 === 0 ? String(i / 2 + 1) : "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"[Math.floor(i / 2)]);
       stage(`<div class="playtip">${part === "A" ? "按 1→2→…→" + n : "按 1→甲→2→乙…交替"} 顺序点击 · 限时 ${P.tl} 秒</div>
         <svg viewBox="0 0 100 78" style="width:100%;height:320px" id="sv"></svg><div class="muted" id="er"></div>`);
-      setPad( TRAIN.session.name, `　${part} 型`);
-      const cols = 4, rows = Math.ceil(n / cols);
-      const cells = shuffle(Array.from({ length: cols * rows }, (_, i) => ({ x: 10 + (i % cols) * 26 + Math.random() * 8, y: 10 + Math.floor(i / cols) * (66 / rows) + Math.random() * 4 }))).slice(0, n);
+      const NS = "http://www.w3.org/2000/svg", sv = $("#sv");
+      const lnk = document.createElementNS(NS, "g");
+      sv.appendChild(lnk); /* 连线层置于节点下方，避免遮挡文字 */
+      let prev = null;
+      setPad("🎯 " + TRAIN.session.name, `　${part} 型`);
+      const cols = n <= 6 ? 3 : n <= 12 ? 4 : 5, rows = Math.ceil(n / cols);
+      const sx = cols > 1 ? 76 / (cols - 1) : 0, sy = rows > 1 ? 58 / (rows - 1) : 0;
+      const pos = shuffle(Array.from({ length: cols * rows }, (_, i) => ({
+        x: 12 + (i % cols) * sx + (Math.random() - 0.5) * 1.2,
+        y: 10 + Math.floor(i / cols) * sy + (Math.random() - 0.5) * 1.2,
+      }))).slice(0, n);
+      const segCross = (a, b, c, d) => { /* 线段 ab 与 cd 是否真交叉（不含端点） */
+        const cr = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+        const d1 = cr(a, b, c), d2 = cr(a, b, d), d3 = cr(c, d, a), d4 = cr(c, d, b);
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+      };
+      const distSeg = (a, b, c) => { /* c 到线段 ab 的距离 */
+        const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+        const t = l2 ? Math.max(0, Math.min(1, ((c.x - a.x) * dx + (c.y - a.y) * dy) / l2)) : 0;
+        return Math.hypot(c.x - a.x - t * dx, c.y - a.y - t * dy);
+      };
+      const CLEAR = 7.2; /* 节点半径 5.6 + 余量：连线不得贴穿非端点节点 */
+      const pathCost = (ord) => {
+        let bad = 0;
+        for (let k = 0; k < ord.length - 1; k++) {
+          for (let j = 0; j < ord.length; j++)
+            if (j !== k && j !== k + 1 && distSeg(pos[ord[k]], pos[ord[k + 1]], pos[ord[j]]) < CLEAR) bad += 4;
+          for (let m = k + 2; m < ord.length - 1; m++)
+            if (segCross(pos[ord[k]], pos[ord[k + 1]], pos[ord[m]], pos[ord[m + 1]])) bad += 2;
+        }
+        return bad;
+      };
+      /* 标签按一条无交叉的自避路径分配到随机点位：节点位置仍随机分散（保留搜索），
+         但正确顺序本身就是不穿节点、不自交的连线路径——高关也绝不会"绕成一团" */
+      const un = new Set(pos.map((_, i) => i));
+      let start = Math.floor(Math.random() * n);
+      const order = [start]; un.delete(start);
+      while (un.size) { /* 最近邻起点 */
+        const last = pos[order[order.length - 1]];
+        let best = null, bd = Infinity;
+        for (const i of un) { const d = Math.hypot(pos[i].x - last.x, pos[i].y - last.y); if (d < bd) { bd = d; best = i; } }
+        order.push(best); un.delete(best);
+      }
+      let cur = pathCost(order);
+      for (let pass = 0; pass < 20; pass++) { /* 2-opt：反转子路径消去残余交叉/穿节点 */
+        let improved = false;
+        for (let i = 0; i < order.length - 2; i++) for (let j = i + 2; j < order.length; j++) {
+          const cand = [...order.slice(0, i + 1), ...order.slice(i + 1, j + 1).reverse(), ...order.slice(j + 1)];
+          const c = pathCost(cand);
+          if (c < cur) { order.splice(0, order.length, ...cand); cur = c; improved = true; }
+        }
+        if (!improved) break;
+      }
+      const cells = order.map(i => pos[i]); /* cells[i] 即标签 i 的节点位置，按序连线即最优路径 */
+      window.__hsSetAnswer('按 ' + labels.join('→') + ' 的顺序依次点击');
       let idx = 0; const t0 = performance.now();
       cells.forEach((pos, i) => {
         const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        c.setAttribute("cx", pos.x); c.setAttribute("cy", pos.y); c.setAttribute("r", 6.5);
+        c.setAttribute("cx", pos.x); c.setAttribute("cy", pos.y); c.setAttribute("r", 5.6);
         c.setAttribute("fill", "#eff6ff"); c.setAttribute("stroke", "#2563eb"); c.style.cursor = "pointer";
         const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
         t.setAttribute("x", pos.x); t.setAttribute("y", pos.y + 2.6); t.setAttribute("text-anchor", "middle");
-        t.setAttribute("font-size", 5.4); t.textContent = labels[i];
+        t.setAttribute("font-size", 5); t.textContent = labels[i];
+        t.style.pointerEvents = "none"; t.style.cursor = "pointer"; /* 文字不拦截鼠标：hover 显手型、点击落到下方 circle 才生效 */
         c.onclick = () => {
           if (!alive(id)) return;
-          if (labels[i] === labels[idx]) { c.setAttribute("fill", "#dcfce7"); idx++; recordTrial(true, performance.now() - t0); if (idx >= n) { pi++; T(350, build, id); } }
+          if (labels[i] === labels[idx]) {
+            c.setAttribute("fill", "#dcfce7");
+            if (prev) { /* 白色底衬 + 绿色主线：交叉处层次分明，线在节点下方不遮挡文字 */
+              const halo = document.createElementNS(NS, "line");
+              halo.setAttribute("x1", prev.x); halo.setAttribute("y1", prev.y);
+              halo.setAttribute("x2", pos.x);    halo.setAttribute("y2", pos.y);
+              halo.setAttribute("stroke", "#ffffff"); halo.setAttribute("stroke-width", "4");
+              halo.setAttribute("stroke-linecap", "round"); halo.setAttribute("opacity", "0.95");
+              lnk.appendChild(halo);
+              const ln = halo.cloneNode(false);
+              ln.setAttribute("stroke", "#16a34a"); ln.setAttribute("stroke-width", "1.8");
+              ln.setAttribute("opacity", "0.95");
+              lnk.appendChild(ln);
+            }
+            prev = pos;
+            idx++; recordTrial(true, performance.now() - t0);
+            if (idx >= n) { pi++; T(350, build, id); }
+          }
           else { errors++; $("#er").textContent = `点错 ${errors} 次`; recordTrial(false, performance.now() - t0); c.setAttribute("fill", "#fee2e2"); T(260, () => c.setAttribute("fill", "#eff6ff"), id); }
         };
         $("#sv").appendChild(c); $("#sv").appendChild(t);
@@ -282,40 +501,68 @@ window.Games = (function () {
     const id = seq;
     const items = 3; let k = 0, solved = 0, totalMoves = 0, t0 = performance.now(), timeAll = 0;
     const make = () => {
-      // 从单塔初始状态出发，随机执行 P.moves 次合法移动得到目标，保证最优步数≤P.moves
+      // 从单塔初始状态出发，随机执行 P.moves 次合法移动得到目标，保证最优步数≤P.moves 且目标不同于初始态
       const start = { A: Array.from({ length: P.balls }, (_, i) => i), B: [], C: [] };
-      const goal = JSON.parse(JSON.stringify(start));
-      const pegs = ["A", "B", "C"];
-      for (let m = 0; m < P.moves; m++) {
-        const from = pegs.filter(p => goal[p].length);
-        const f = rnd(from), b = goal[f].pop();
-        const to = rnd(pegs.filter(p => p !== f && goal[p].length < 3));
-        goal[to].push(b);
+      const pegs = ["A", "B", "C"], key = (o) => pegs.map(p => o[p].length).join(","); /* 只比较各柱球数：柱内顺序变化不算目标变化 */
+      let goal = null;
+      for (let attempt = 0; attempt < 60; attempt++) {
+        goal = JSON.parse(JSON.stringify(start));
+        let lastFrom = null;
+        for (let m = 0; m < P.moves; m++) {
+          const from = pegs.filter(p => goal[p].length);
+          const f = rnd(from), b = goal[f].pop();
+          const cand = pegs.filter(p => p !== f && goal[p].length < P.balls && p !== lastFrom); /* 禁止立即搬回上一根，防止来回抵消 */
+          const all = pegs.filter(p => p !== f && goal[p].length < P.balls);
+          goal[rnd(cand.length ? cand : all)].push(b);
+          lastFrom = f;
+        }
+        if (key(goal) !== key(start)) break;
       }
+      if (key(goal) === key(start)) { /* 极端兜底：强制摆出与目标不同的布局 */
+        goal = JSON.parse(JSON.stringify(start));
+        goal.B.push(goal.A.pop());
+      }
+      pegs.forEach(p => goal[p].sort((a, b) => a - b)); /* 柱内始终大盘在下、小盘在上 */
       return { start, goal };
     };
     const render = (it) => {
-      const draw = (cfg, goalMode) => ["A", "B", "C"].map((peg, pi2) => `<div style="text-align:center;${goalMode ? "" : "cursor:pointer"}" ${goalMode ? "" : `data-peg="${peg}"`}>
-        <div style="height:130px;display:flex;flex-direction:column-reverse;align-items:center;gap:4px">
-        ${cfg[peg].map(b2 => `<div style="width:54px;height:34px;border-radius:8px;background:${["#dc2626", "#16a34a", "#d97706", "#7c3aed", "#2563eb"][b2]};${!goalMode && sel === peg && b2 === cfg[peg][cfg[peg].length - 1] ? "outline:3px solid #2563eb" : ""}"></div>`).join("")}
-        <div style="width:70px;height:8px;background:#94a3b8;border-radius:4px"></div><div class="muted">${peg}</div></div></div>`).join("");
-      stage(`<div class="playtip">摆成上方目标布局（最优约 ${P.moves} 步 · 限时 ${P.tl}s）</div>
+      if (it.goal.B.length === 0 && it.goal.C.length === 0) { /* 最终防呆：目标绝不能是「全部在A柱」的初始布局 */
+        it.goal = JSON.parse(JSON.stringify(it.start));
+        it.goal.B.push(it.goal.A.pop());
+      }
+      const COLORS = ["#dc2626", "#16a34a", "#d97706", "#7c3aed", "#2563eb", "#0891b2"];
+      const diskW = (b) => Math.round(26 + (P.balls - 1 - b) * 50 / Math.max(1, P.balls - 1)); /* 编号越小盘越大 */
+      const draw = (cfg, goalMode) => ["A", "B", "C"].map((peg) => {
+        const topIdx = cfg[peg].length - 1;
+        const lifted = !goalMode && sel === peg && topIdx >= 0;
+        return `<div style="text-align:center;${goalMode ? "" : "cursor:pointer"}" ${goalMode ? "" : `data-peg="${peg}"`}>
+        <div style="position:relative;width:100px;height:134px;margin:0 auto">
+          <div style="position:absolute;bottom:0;left:5px;right:5px;height:7px;background:#94a3b8;border-radius:4px"></div>
+          <div style="position:absolute;bottom:6px;left:50%;width:4px;height:120px;background:#94a3b8;transform:translateX(-50%)"></div>
+          <div style="position:absolute;bottom:8px;left:0;right:0;display:flex;flex-direction:column-reverse;align-items:center;gap:1px">
+            ${cfg[peg].map((b, bi) => `<div style="width:${diskW(b)}px;height:19px;border-radius:5px;background:${COLORS[b]};box-shadow:0 1px 2px rgba(0,0,0,.2);position:relative;${lifted && bi === topIdx ? "outline:3px solid #2563eb;outline-offset:1px;transform:translateY(-8px);z-index:2;" : ""}"></div>`).join("")}
+          </div>
+        </div><div class="muted">${peg}</div></div>`;
+      }).join("");
+      stage(`<div class="playtip">摆成上方目标布局（每次只能取最上面的球 · 最优约 ${P.moves} 步 · 限时 ${P.tl}s）</div>
         <div class="row" style="gap:24px;justify-content:center" id="goal">${draw(it.goal, true)}</div>
         <div class="row" style="gap:24px;justify-content:center;margin-top:10px" id="board"></div>
         <div class="muted" id="mv">第 ${k + 1}/${items} 题 · 已移动 0 步</div>`);
-      setPad( TRAIN.session.name, `　第 ${k + 1} 题`);
-      let sel = null, moves = 0;
+      setPad("🎯 " + TRAIN.session.name, `　第 ${k + 1} 题`);
+      let sel = null, moves = 0, done = false;
+      window.__hsSetAnswer('目标布局：A[' + it.goal.A + '] B[' + it.goal.B + '] C[' + it.goal.C + ']（编号越小盘越大，只能取各柱最上面一个），用最少步摆成它');
       const board = $("#board"); board.innerHTML = draw(it.start, false);
       const onPeg = (peg) => {
-        if (!alive(id)) return;
+        if (!alive(id) || done) return;
         if (sel === null) { if (it.start[peg].length) sel = peg; }
         else if (sel === peg) sel = null;
         else {
           const b2 = it.start[sel].pop();
-          if (b2 !== undefined && it.start[peg].length < 3) { it.start[peg].push(b2); moves++; totalMoves++; }
+          if (b2 !== undefined && it.start[peg].length < P.balls) { it.start[peg].push(b2); moves++; totalMoves++; }
           else if (b2 !== undefined) it.start[sel].push(b2);
           sel = null;
           if (JSON.stringify(it.start) === JSON.stringify(it.goal)) {
+            done = true;
             solved++; timeAll += (performance.now() - t0) / 1000;
             recordTrial(moves <= Math.max(P.moves + 2, P.balls + 1), performance.now() - t0);
             k++; if (k >= items) return finish();
@@ -324,11 +571,12 @@ window.Games = (function () {
           }
         }
         board.innerHTML = draw(it.start, false);
+        $("#mv").textContent = `第 ${k + 1}/${items} 题 · 已移动 ${moves} 步`;
         bindPegs();
       };
       const bindPegs = () => board.querySelectorAll("[data-peg]").forEach(el => el.onclick = () => onPeg(el.dataset.peg));
       bindPegs();
-      T(P.tl * 1000, () => { if (alive(id) && k < items && board.innerHTML) { recordTrial(false, P.tl * 1000, true); k++; if (k >= items) finish(); else { t0 = performance.now(); render(make()); } } }, id);
+      T(P.tl * 1000, () => { if (!done && alive(id) && k < items && board.innerHTML) { done = true; recordTrial(false, P.tl * 1000, true); k++; if (k >= items) finish(); else { t0 = performance.now(); render(make()); } } }, id);
     };
     render(make());
   };
@@ -342,26 +590,68 @@ window.Games = (function () {
       if (t >= trials) return finish();
       t++;
       if (P.mode === "nback") {
-        const stream = Array.from({ length: 14 }, () => Math.floor(Math.random() * 10));
-        let i = 0;
-        stage(`<div class="playtip">当前数字与前面第 <b>${P.len}</b> 个相同时点【相同】，否则点【不同】</div>
-          <div class="stim" id="s">·</div><div class="row" id="ab"></div><div class="muted">第 ${t}/${trials} 轮</div>`);
-        setPad( TRAIN.session.name, `　${t}/${trials} 轮`);
+        const N = P.len, CAP = 12;
+        const slots = new Set(); let guard = 0;
+        while (slots.size < Math.round(CAP / 3) && guard++ < 500) {
+          const s2 = N + Math.floor(Math.random() * CAP);
+          if ([...slots].every(x => Math.abs(x - s2) >= 2)) slots.add(s2);
+        }
+        const stream = [];
+        for (let j = 0; j < N + CAP; j++) {
+          if (j >= N) {
+            if (slots.has(j)) stream[j] = stream[j - N];
+            else { let d; do { d = Math.floor(Math.random() * 10); } while (d === stream[j - N]); stream[j] = d; }
+          } else stream[j] = Math.floor(Math.random() * 10);
+        }
+        let i = 0, timer = null;
+        const eg = N === 1 ? "6 → 6，后一个 6 与前面第 1 个 6 相同" : N === 2 ? "7 → 3 → 7，最后的 7 与前面第 2 个 7 相同" : "4 → 1 → 9 → 4，最后的 4 与前面第 3 个 4 相同";
+        window.__hsSetAnswer("");
+        stage(`<div class="playtip">n-back 规则：把<b>当前数字</b>和它<b>前面第 ${N} 个</b>数字比较（从当前往前数 ${N} 个，不含当前${N === 1 ? "，也就是上一个" : ""}）。如 ${eg}，应选【相同】；否则选【不同】。</div>
+          <div class="stim" id="s">·</div><div class="muted" id="phase"></div><div class="row" id="ab"></div><div class="muted" id="prog">判定 0/${CAP}</div>`);
+        setPad("🎯 " + TRAIN.session.name, `　N=${N} · 判定 0/${CAP}`);
         const step2 = () => {
           if (!alive(id)) return;
-          if (i >= stream.length) return T(300, next, id);
+          if (timer) { clearTimeout(timer); timer = null; }
+          if (i >= stream.length) return finish();
           $("#s").textContent = stream[i]; speak(String(stream[i]));
-          const isT = i >= P.len && stream[i] === stream[i - P.len];
+          if (i < N) {
+            $("#phase").textContent = `记忆引导 ${i + 1}/${N}（不判定）`;
+            $("#ab").innerHTML = "";
+            i++; timer = T(1100, step2, id); return;
+          }
+          const isT = stream[i] === stream[i - N], judged = i - N + 1;
+          window.__hsSetAnswer((isT ? "相同" : "不同") + "：当前 " + stream[i] + "，前面第 " + N + " 个是 " + stream[i - N]);
+          $("#phase").textContent = `当前 ${stream[i]} ← 往前数 ${N} 个`;
+          $("#prog").textContent = `判定 ${judged}/${CAP}`;
+          setPad("🎯 " + TRAIN.session.name, `　N=${N} · 判定 ${judged}/${CAP}`);
           const t0 = performance.now();
+          let answered = false;
+          const answer = (ok) => {
+            if (answered || !alive(id)) return;
+            answered = true;
+            if (timer) { clearTimeout(timer); timer = null; }
+            recordTrial(ok, performance.now() - t0);
+            i++;
+            if (judged >= CAP) return finish();
+            step2();
+          };
           $("#ab").innerHTML = `<button class="pbtn" id="no">不同</button><button class="pbtn primary" id="yes">相同</button>`;
-          $("#yes").onclick = () => { recordTrial(isT, performance.now() - t0); i++; step2(); };
-          $("#no").onclick = () => { recordTrial(!isT, performance.now() - t0); i++; step2(); };
-          T(2600, () => { if (i < stream.length && $("#s").textContent == stream[i]) { recordTrial(false, 2600, true); i++; step2(); } }, id);
+          $("#yes").onclick = () => answer(isT);
+          $("#no").onclick = () => answer(!isT);
+          timer = T(2600, () => {
+            if (answered || !alive(id)) return;
+            answered = true;
+            recordTrial(false, 2600, true);
+            i++;
+            if (judged >= CAP) return finish();
+            step2();
+          }, id);
         };
         step2();
       } else {
         const len = Math.max(2, P.len + (Math.random() < 0.4 ? (Math.random() < 0.5 ? -1 : 1) : 0));
         const digits = Array.from({ length: len }, () => Math.floor(Math.random() * 10));
+        window.__hsSetAnswer('应输入：' + (P.mode === 'fwd' ? digits.join('') : [...digits].reverse().join('')));
         let shown = 0, input = "";
         const distract = P.distr ? Array.from({ length: 2 }, () => Math.floor(Math.random() * 10)) : null;
         stage(`<div class="playtip">${P.mode === "fwd" ? "按顺序" : "【倒着】"}输入刚出现的数字${P.chan === "听觉" ? "（仅语音报数）" : ""}${distract ? "；<b style='color:#dc2626'>忽略中间插入的干扰数</b>" : ""}</div>
@@ -369,7 +659,7 @@ window.Games = (function () {
           <div class="row" id="kb" style="justify-content:center"></div>
           <div class="row"><button class="pbtn sm" id="del">删除</button><button class="pbtn primary sm" id="ok2">确定</button></div>
           <div class="muted">第 ${t}/${trials} 轮</div>`);
-        setPad( TRAIN.session.name, `　${t}/${trials} 轮`);
+        setPad("🎯 " + TRAIN.session.name, `　${t}/${trials} 轮`);
         const seqAll = distract ? [...digits.slice(0, Math.ceil(len / 2)), ...distract, ...digits.slice(Math.ceil(len / 2))] : digits;
         const show = () => {
           if (shown >= seqAll.length) return kb();
@@ -405,24 +695,65 @@ window.Games = (function () {
     const listA = shuffle(POOL_A).slice(0, P.len);
     const listB = shuffle(POOL_B).slice(0, Math.min(P.len, 10));
     const listT = shuffle(POOL_T).slice(0, P.len);
+
+    const norm = (x) => String(x || "").replace(/[\s，,、；;。．.]/g, "");
+    const sameLenTypo = (a, b) => a.length === b.length && [...a].filter((ch, k) => ch !== b[k]).length === 1;
+    const scoreRecall = (text, pool) => {
+      const got = new Set();
+      for (const raw of String(text || "").split(/[\s，,、；;]+/).filter(Boolean)) {
+        const w = norm(raw);
+        if (!w) continue;
+        const hit = pool.find(l => l === w || (w.length >= 2 && (l.includes(w) || sameLenTypo(w, l))));
+        if (hit) got.add(hit);
+      }
+      return got.size;
+    };
+    const recallBox = (iid, ph, hidden) => `<input id="${iid}" placeholder="${ph}" style="width:100%;max-width:460px;font-size:15px;padding:12px${hidden ? ";display:none" : ""}">
+      <div id="wrap_${iid}" style="${hidden ? "display:none" : ""}">${voiceBtn(iid)}</div>`;
+    const speechOK = typeof window.SpeechRecognition !== "undefined" || typeof window.webkitSpeechRecognition !== "undefined";
+    const voiceBtn = (iid) => speechOK ? `<button class="pbtn sm" type="button" id="voice_${iid}" style="margin-left:6px" title="患者端手机浏览器推荐：说出回忆的词，自动转文字（需允许麦克风）">🎤 语音口述</button>` : '';
+    const bindVoice = (iid) => {
+      const btn = $("#voice_" + iid), inp = $("#" + iid);
+      if (!btn || !inp) return;
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      let rec = null;
+      const reset = () => { btn.dataset.on = "0"; btn.textContent = "🎤 语音口述"; };
+      btn.onclick = () => {
+        if (btn.dataset.on === "1") { try { rec && rec.stop(); } catch (e) {} reset(); return; }
+        try {
+          rec = new SR(); rec.lang = "zh-CN"; rec.continuous = true; rec.interimResults = false;
+          let said = "";
+          rec.onresult = (e) => {
+            for (let k = e.resultIndex; k < e.results.length; k++) if (e.results[k].isFinal) said += e.results[k][0].transcript;
+            const txt = said.replace(/[，,、。．.\s]+/g, " ").trim();
+            if (txt) inp.value = (inp.value.trim() + " " + txt).trim();
+          };
+          rec.onerror = reset; rec.onend = reset;
+          rec.start(); btn.dataset.on = "1"; btn.textContent = "🎤 聆听中…点此结束";
+        } catch (e) { reset(); }
+      };
+    };
     let trialIdx = 0;
     const learn = () => {
       if (!alive(id)) return;
+      let done = false;
       if (trialIdx >= (P.trials || 2)) return delayPhase();
       trialIdx++;
-      stage(`<div class="playtip">认真听词表（第 ${trialIdx}/${P.trials || 2} 遍），结束后尽量回忆</div>
+      stage(`<div class="playtip">认真听词表（第 ${trialIdx}/${P.trials || 2} 遍），结束后尽量回忆（说出或输入均可）</div>
         <button class="pbtn primary" id="ls">🔊 播放词表</button>
-        <input id="w" placeholder="回忆的词用空格分隔（工作人员可代录）" style="width:100%;max-width:460px;font-size:15px;padding:12px;display:none">
+        ${recallBox('w', '说出或输入回忆的词（支持错别字）', true)}
         <button class="pbtn primary sm" id="ok" style="display:none">提交回忆</button>`);
-      setPad( TRAIN.session.name, `　学习 ${trialIdx}/${P.trials || 2}`);
+      bindVoice('w');
+      setPad("🎯 " + TRAIN.session.name, `　学习 ${trialIdx}/${P.trials || 2}`);
+      window.__hsSetAnswer('第一组词表：' + listA.join(' '));
       $("#ls").onclick = () => {
         $("#ls").disabled = true;
         listA.forEach((w, i) => T(i * 1100, () => speak(w), id));
-        T(listA.length * 1100 + 400, () => { $("#w").style.display = "block"; $("#ok").style.display = "inline-block"; }, id);
+        T(listA.length * 1100 + 400, () => { $("#w").style.display = "block"; $("#wrap_w").style.display = "block"; $("#ok").style.display = "inline-block"; }, id);
       };
       $("#ok").onclick = () => {
-        const words = $("#w").value.split(/[，,、\s]+/).filter(Boolean);
-        const right = words.filter(w => listA.some(l => l === w || l.includes(w))).length;
+        if (done) return; done = true;
+        const right = scoreRecall($("#w").value, listA);
         recordTrial(right >= Math.max(2, Math.ceil(P.len * 0.5)), 0);
         recordTrial(right > 0, 0);
         T(300, learn, id);
@@ -430,14 +761,16 @@ window.Games = (function () {
     };
     const delayPhase = () => {
       if (!alive(id)) return;
+      let done = false;
       if (P.inter) {
         stage(`<div class="playtip">干扰词表：听完后回忆这一组</div>
           <button class="pbtn primary" id="ls2">🔊 播放干扰词表</button>
-          <input id="w2" style="width:100%;max-width:460px;font-size:15px;padding:12px;display:none" placeholder="回忆干扰词表">
+          ${recallBox('w2', '说出或输入回忆的干扰词', true)}
           <button class="pbtn primary sm" id="ok2" style="display:none">提交</button>`);
+        bindVoice('w2');
         $("#ls2").onclick = () => { $("#ls2").disabled = true; listB.forEach((w, i) => T(i * 1100, () => speak(w), id));
-          T(listB.length * 1100 + 400, () => { $("#w2").style.display = "block"; $("#ok2").style.display = "inline-block"; }, id); };
-        $("#ok2").onclick = () => { recordTrial(true, 0); countdown(); };
+          T(listB.length * 1100 + 400, () => { $("#w2").style.display = "block"; $("#wrap_w2").style.display = "block"; $("#ok2").style.display = "inline-block"; }, id); };
+        $("#ok2").onclick = () => { if (done) return; done = true; recordTrial(scoreRecall($("#w2").value, listB) > 0, 0); countdown(); };
       } else countdown();
     };
     const countdown = () => {
@@ -446,12 +779,14 @@ window.Games = (function () {
       const iv = IV(1000, () => { left--; const el = $("#cd"); if (el) el.textContent = left; if (left <= 0) { clearInterval(iv); recall(); } }, id);
     };
     const recall = () => {
-      stage(`<div class="playtip">请回忆第一组词表（尽量多说）</div>
-        <input id="dw" style="width:100%;max-width:460px;font-size:15px;padding:12px" placeholder="用空格分隔">
+      let done = false;
+      stage(`<div class="playtip">请回忆第一组词表（尽量多说，说出或输入均可）</div>
+        ${recallBox('dw', '说出或输入回忆的词（支持错别字）', false)}
         <button class="pbtn primary sm" id="ok3">提交回忆</button>`);
+      bindVoice('dw');
       $("#ok3").onclick = () => {
-        const words = $("#dw").value.split(/[，,、\s]+/).filter(Boolean);
-        const right = words.filter(w => listA.some(l => l === w || l.includes(w))).length;
+        if (done) return; done = true;
+        const right = scoreRecall($("#dw").value, listA);
         recordTrial(right >= Math.max(2, Math.ceil(P.len * 0.4)), 0);
         if (P.recog) recogPhase(); else if (P.theme) themePhase(); else finish();
       };
@@ -462,25 +797,28 @@ window.Games = (function () {
       let i = 0;
       const ask = () => {
         if (!alive(id)) return;
+        let done = false;
         if (i >= items.length) return P.theme ? themePhase() : finish();
         stage(`<div class="playtip">这个词在第一组词表里出现过吗？</div><div class="stim" style="font-size:36px">${items[i][0]}</div>
           <div class="row"><button class="pbtn" id="no">没有</button><button class="pbtn primary" id="yes">出现过</button></div>
           <div class="muted">再认 ${i + 1}/${items.length}</div>`);
-        $("#yes").onclick = () => { recordTrial(!!items[i][1], 0); i++; ask(); };
-        $("#no").onclick = () => { recordTrial(!items[i][1], 0); i++; ask(); };
+        $("#yes").onclick = () => { if (done) return; done = true; recordTrial(!!items[i][1], 0); i++; ask(); };
+        $("#no").onclick = () => { if (done) return; done = true; recordTrial(!items[i][1], 0); i++; ask(); };
       };
       ask();
     };
     const themePhase = () => {
+      let done = false;
       stage(`<div class="playtip">主题切换：听新词表并回忆（场景类）</div>
         <button class="pbtn primary" id="ls3">🔊 播放新词表</button>
-        <input id="w3" style="width:100%;max-width:460px;font-size:15px;padding:12px;display:none" placeholder="回忆新词表">
+        ${recallBox('w3', '说出或输入回忆的新词', true)}
         <button class="pbtn primary sm" id="ok4" style="display:none">提交</button>`);
+      bindVoice('w3');
       $("#ls3").onclick = () => { $("#ls3").disabled = true; listT.forEach((w, i) => T(i * 1100, () => speak(w), id));
-        T(listT.length * 1100 + 400, () => { $("#w3").style.display = "block"; $("#ok4").style.display = "inline-block"; }, id); };
+        T(listT.length * 1100 + 400, () => { $("#w3").style.display = "block"; $("#wrap_w3").style.display = "block"; $("#ok4").style.display = "inline-block"; }, id); };
       $("#ok4").onclick = () => {
-        const words = $("#w3").value.split(/[，,、\s]+/).filter(Boolean);
-        recordTrial(words.filter(w => listT.some(l => l === w || l.includes(w))).length >= 2, 0);
+        if (done) return; done = true;
+        recordTrial(scoreRecall($("#w3").value, listT) >= 2, 0);
         finish();
       };
     };
@@ -498,17 +836,18 @@ window.Games = (function () {
       b++;
       const picks = shuffle(base).slice(0, Math.min(P.pairs, 6));
       const cards = shuffle(picks.flatMap(p => [{ e: p, pair: p }, { e: p, pair: p }]));
-      stage(`<div class="playtip">先记住每张卡的位置（${P.memo} 秒），隐藏后延迟 ${P.delay || 0} 秒，再点击两张相同图案完成配对</div>
+      window.__hsSetAnswer('需配对的图案：' + picks.join(' '));
+      stage(`<div class="playtip">先记住每张卡的位置（${P.memo} 秒），隐藏后延迟 ${P.delay || 0} 秒，延迟结束后点击两张相同图案完成配对</div>
         <div id="grid" style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;max-width:440px"></div>
         <div class="muted" id="st">记忆阶段…</div>`);
-      setPad( TRAIN.session.name, `　第 ${b}/${boards} 板`);
+      setPad("🎯 " + TRAIN.session.name, `　第 ${b}/${boards} 板`);
       const grid = $("#grid");
       grid.innerHTML = cards.map((c, i) => `<button class="pbtn sm" style="font-size:26px" data-i="${i}">${c.e}</button>`).join("");
       T(P.memo * 1000, () => {
         if (!alive(id)) return;
         grid.innerHTML = cards.map((c, i) => `<button class="pbtn sm" style="font-size:26px" data-i="${i}">❓</button>`).join("");
         $("#st").textContent = P.delay ? `延迟 ${P.delay} 秒…` : "开始配对：点击两张相同图案";
-        T((P.delay || 0) * 1000, () => {
+        const startAnswer = () => {
           if (!alive(id)) return;
           $("#st").textContent = "点击两张相同图案的卡片";
           let open = [], donePairs = 0; const t0 = performance.now();
@@ -524,7 +863,8 @@ window.Games = (function () {
               else T(650, () => { x.btn.textContent = "❓"; y.btn.textContent = "❓"; x.btn.disabled = false; y.btn.disabled = false; }, id);
             }
           });
-        }, id);
+        };
+        T((P.delay || 0) * 1000, () => { if (alive(id)) startAnswer(); }, id);
       }, id);
     };
     build();
@@ -533,37 +873,80 @@ window.Games = (function () {
   /* —— LM-04 超市购物（场景寻物 + 前瞻记忆）—— */
   E["LM-04"] = (P) => {
     const id = seq;
-    const goods = ["🍎", "🍞", "🥛", "🥚", "🍌", "🧀", "🍅", "🥕", "🐟", "🍪", "🍜", "🧻", "🧴", "🍫", "🥜", "🌽", "🧅", "🥔"];
+    const goods = ["🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓", "🫐", "🍒", "🍑", "🥝", "🥭", "🍍", "🥥", "🥑", "🍅", "🍆", "🥕", "🌽", "🥦", "🥬", "🥒", "🧄", "🧅", "🥔", "🍠", "🥜", "🌰", "🍞", "🥐", "🥖", "🧀", "🥚", "🧈", "🍯", "🍫", "🍬", "🍪", "🍰", "🧁", "🍜", "🍝", "🍕", "🍔", "🌮", "🍣", "🐟", "🦐", "🥛", "☕", "🧃", "🧻", "🧴", "🧼"];
     const similar = { "🍎": ["🍑", "🍅"], "🍌": ["🥒", "🌽"], "🥛": ["🧴"], "🍞": ["🍪", "🧀"], "🥚": ["🧅", "🥔"], "🍅": ["🍎", "🥕"], "🥕": ["🥔", "🧅"] };
-    const list = shuffle(goods).slice(0, Math.min(P.items, 8));
+    const list = shuffle(goods).slice(0, Math.min(P.items, 10));
     const pmList = P.pm ? shuffle(goods.filter(g => !list.includes(g))).slice(0, Math.min(P.pm, 4)) : [];
-    const cells = [];
-    for (let z = 0; z < P.zones * 2; z++) cells.push(...shuffle(goods).slice(0, 4));
-    while (cells.length < P.zones * 8) cells.push(rnd(goods));
-    if (P.sim) cells.forEach((g, i) => { const s = similar[g]; if (s && Math.random() < 0.4) cells[i] = rnd(s); });
+    window.__hsSetAnswer('购物清单：' + list.join(' ') + (pmList.length ? '；稍后执行：' + pmList.join(' ') : ''));
+    const need = P.zones * 8;
+    const seeds = [...list, ...pmList];
+    const rest = shuffle(goods.filter(g => !seeds.includes(g)));
+    const cells = shuffle([...seeds, ...rest.slice(0, Math.max(0, need - seeds.length))]);
+    if (P.sim) {
+      const must = new Set(seeds);
+      const used = new Set(cells);
+      const p = P.sim === 3 ? 0.7 : P.sim === 2 ? 0.55 : 0.4;
+      cells.forEach((g, i) => {
+        if (must.has(g)) return;
+        const s = similar[g];
+        if (!s || Math.random() >= p) return;
+        const cand = shuffle(s).find(x => !used.has(x));
+        if (cand) { used.delete(g); used.add(cand); cells[i] = cand; }
+      });
+    }
     const found = new Set(), pmDone = new Set();
-    stage(`<div class="playtip">购物清单：${list.join(" ")}${pmList.length ? `<br><span style="color:#b45309">稍后执行（清单找完后再点）：${pmList.join(" ")}</span>` : ""}${P.tl ? " · 限时 " + (P.tl === 1 ? 120 : 90) + " 秒" : ""}</div>
-      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;max-width:460px" id="shelf"></div>
+    const chip = (g, done, kind) => {
+      const c = kind === "pm"
+        ? (done ? { bg: "#fef3c7", bd: "#d97706", fg: "#92400e" } : { bg: "#fffbeb", bd: "#fcd34d", fg: "#92400e" })
+        : (done ? { bg: "#dcfce7", bd: "#16a34a", fg: "#166534" } : { bg: "#fff", bd: "#d5e2db", fg: "#475569" });
+      return `<span style="display:inline-block;min-width:26px;text-align:center;padding:2px 6px;margin:2px;border-radius:8px;border:2px solid ${c.bd};background:${c.bg};color:${c.fg};${done ? "text-decoration:line-through;font-weight:600" : ""}">${g}${done ? " ✓" : ""}</span>`;
+    };
+    const renderTip = () => {
+      const tip = $("#tip");
+      if (!tip) return;
+      tip.innerHTML = `购物清单：${list.map(g => chip(g, found.has(g), "list")).join("")}${pmList.length ? `<br><span style="color:#b45309">稍后执行（清单找完后再点）：</span>${pmList.map(g => chip(g, pmDone.has(g), "pm")).join("")}` : ""}${P.tl ? `<div style="margin-top:6px;font-size:13px">限时 ${(P.tl === 1 ? 120 : 90)} 秒</div>` : ""}`;
+    };
+    stage(`<style>
+      #shelf{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:5px;max-width:680px;margin:0 auto}
+      #shelf .pbtn{padding:5px 2px;line-height:1.2;min-height:46px;border-radius:9px}
+      @media(max-width:560px){#shelf{grid-template-columns:repeat(6,minmax(0,1fr));max-width:100%}}
+      </style>
+      <div class="playtip" id="tip"></div>
+      <div id="shelf"></div>
       <div class="muted" id="pr"></div>`);
-    setPad( TRAIN.session.name, `　清单 ${list.length} + 稍后 ${pmList.length}`);
+    setPad("🎯 " + TRAIN.session.name, `　清单 ${list.length} + 稍后 ${pmList.length}`);
     const t0 = performance.now();
     const render = () => {
-      $("#shelf").innerHTML = cells.map((g, i) => `<button class="pbtn sm" style="font-size:24px" data-i="${i}">${g}</button>`).join("");
+      renderTip();
+      $("#shelf").innerHTML = cells.map((g, i) => {
+        const isList = list.includes(g), isPm = pmList.includes(g);
+        const done = (isList && found.has(g)) || (isPm && pmDone.has(g));
+        const st = done
+          ? `background:${isPm ? "#fef3c7" : "#dcfce7"};border-color:${isPm ? "#d97706" : "#16a34a"};opacity:1`
+          : "";
+        return `<button class="pbtn sm" style="font-size:22px;${st}" data-i="${i}"${done ? " disabled" : ""}>${g}${done ? `<span style="font-size:11px;vertical-align:top;color:${isPm ? "#b45309" : "#15803d"}">✓</span>` : ""}</button>`;
+      }).join("");
       $("#pr").textContent = `已找到 ${found.size}/${list.length} · 稍后任务 ${pmDone.size}/${pmList.length}`;
       $("#shelf").querySelectorAll("[data-i]").forEach(btn => btn.onclick = () => {
         if (!alive(id)) return;
         const g = cells[+btn.dataset.i];
-        if (list.includes(g) && !found.has(g)) { found.add(g); btn.disabled = true; btn.style.opacity = .3; recordTrial(true, performance.now() - t0); }
+        if (list.includes(g) && !found.has(g)) { found.add(g); recordTrial(true, performance.now() - t0); }
         else if (list.includes(g) && found.has(g)) { /* ignore */ }
         else if (pmList.includes(g) && !pmDone.has(g)) {
           if (found.size < list.length) { recordTrial(false, performance.now() - t0); toast("这是【稍后执行】的，先把清单找完", false); return; }
-          pmDone.add(g); btn.disabled = true; btn.style.opacity = .3; recordTrial(true, performance.now() - t0);
+          pmDone.add(g); recordTrial(true, performance.now() - t0);
         } else recordTrial(false, performance.now() - t0);
         if (found.size >= list.length && pmDone.size >= pmList.length) { toast("采购完成！", true); finish(); }
         else render();
       });
-      if (P.tl) T((P.tl === 1 ? 120 : 90) * 1000, () => { if (alive(id) && $("#shelf")) { recordTrial(false, 1000, true); finish(); } }, id);
     };
+    if (P.tl) T((P.tl === 1 ? 120 : 90) * 1000, () => {
+      if (alive(id) && $("#shelf")) {
+        const unfinished = (list.length - found.size) + (pmList.length - pmDone.size);
+        for (let k = 0; k < unfinished; k++) recordTrial(false, 1000, true);
+        finish();
+      }
+    }, id);
     render();
   };
 
@@ -582,29 +965,49 @@ window.Games = (function () {
     if (P.verb) items = VERB.slice(0, P.n);
     else if (P.cat) items = [["🔨", "锤子"], ["🪚", "锯子"], ["🔩", "螺丝"], ["🪛", "螺丝刀"], ["🧰", "工具箱"], ["⚙️", "齿轮"], ["🪜", "梯子"], ["🧱", "砖头"]].slice(0, P.n);
     else items = shuffle(TIERS[Math.min(P.freq || 1, 5)]).slice(0, Math.min(P.n || 8, 8));
+    const speechOK = typeof window.SpeechRecognition !== "undefined" || typeof window.webkitSpeechRecognition !== "undefined";
     let i = 0;
     const ask = () => {
       if (!alive(id)) return;
       if (i >= items.length) return finish();
       const [emoji, ans] = items[i];
+      window.__hsSetAnswer('名称：' + ans);
       stage(`<div class="stim" style="font-size:96px">${emoji}</div>
-        <input id="nm" placeholder="请说出名称（工作人员代为输入）" style="width:320px;font-size:17px;padding:12px">
-        <div class="row">
-          ${P.hint >= 2 ? `<button class="pbtn sm" id="h1">💡 类别提示</button>` : ""}
-          ${P.hint >= 1 ? `<button class="pbtn sm" id="h2">💡 首字提示</button>` : ""}
-          <button class="pbtn primary sm" id="ok">确定</button></div>
-        <div class="muted" id="hb"></div><div class="muted">第 ${i + 1}/${items.length} 项${P.tl ? " · 限时" : ""}</div>`);
-      setPad( TRAIN.session.name, `　${i + 1}/${items.length}`);
-      let used = 0; const t0 = performance.now();
-      const cat = { "猫": "动物", "狗": "动物", "苹果": "水果", "汽车": "交通工具", "太阳": "天体", "鱼": "动物", "树": "植物", "房子": "建筑", "大象": "动物", "长颈鹿": "动物", "飞机": "交通工具", "手表": "物品", "铅笔": "文具", "草莓": "水果", "自行车": "交通工具", "手电筒": "用品", "章鱼": "动物", "蘑菇": "菌类", "吉他": "乐器", "菠萝": "水果", "锚": "船具", "蜡烛": "用品", "磁铁": "物品", "书包": "用品", "骆驼": "动物", "猫头鹰": "动物", "小号": "乐器", "鼓": "乐器", "椅子": "家具", "扫把": "工具", "水桶": "工具", "指南针": "仪器", "袋鼠": "动物", "刺猬": "动物", "雕像": "艺术品", "星球": "天体", "帐篷": "用品", "小屋": "建筑", "绳结": "物品", "硬币": "钱币", "跑步": "运动", "吃饭": "日常", "睡觉": "日常", "读书": "学习", "洗澡": "日常", "锤子": "工具", "锯子": "工具", "螺丝": "零件", "螺丝刀": "工具", "工具箱": "工具", "齿轮": "零件", "梯子": "工具", "砖头": "建材" }[ans] || "物品";
-      if ($("#h1")) $("#h1").onclick = () => { used = Math.max(used, 1); if (hintLevel < 1) hintLevel = 1; $("#hb").textContent = "类别：" + cat; speak("类别是，" + cat); };
-      if ($("#h2")) $("#h2").onclick = () => { used = 2; hintLevel = 2; $("#hb").textContent = "第一个字：" + ans[0]; speak("第一个字是，" + ans[0]); };
+        <div class="row" style="align-items:center;gap:8px">
+          <input id="nm" placeholder="请说出名称（语音口述或手动输入）" style="width:320px;font-size:17px;padding:12px">
+          ${speechOK ? `<button class="pbtn sm" type="button" id="voice_nm" title="患者端手机浏览器推荐：说出图片名称，自动转文字（需允许麦克风）">🎤 语音口述</button>` : ""}
+          <button class="pbtn primary sm" id="ok">确定</button>
+        </div>
+        <div class="muted">第 ${i + 1}/${items.length} 项${P.tl ? " · 限时" : ""}</div>`);
+      setPad("🎯 " + TRAIN.session.name, `　${i + 1}/${items.length}`);
+      if (speechOK) {
+        const vbtn = $("#voice_nm"), vin = $("#nm");
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let rec = null;
+        const reset = () => { vbtn.dataset.on = "0"; vbtn.textContent = "🎤 语音口述"; };
+        vbtn.onclick = () => {
+          if (vbtn.dataset.on === "1") { try { rec && rec.stop(); } catch (e) {} reset(); return; }
+          try {
+            rec = new SR(); rec.lang = "zh-CN"; rec.continuous = false; rec.interimResults = false;
+            let said = "";
+            rec.onresult = (e) => {
+              for (let k = e.resultIndex; k < e.results.length; k++) if (e.results[k].isFinal) said += e.results[k][0].transcript;
+              const txt = said.replace(/[，,、。．.\s]+/g, "").trim();
+              if (txt) vin.value = txt;
+            };
+            rec.onerror = reset; rec.onend = reset;
+            rec.start(); vbtn.dataset.on = "1"; vbtn.textContent = "🎤 聆听中…点此结束";
+          } catch (e) { reset(); }
+        };
+      }
+      let done = false; const t0 = performance.now();
       $("#ok").onclick = () => {
+        if (done) return; done = true;
         const v = $("#nm").value.trim();
         recordTrial(!!v && (ans.includes(v) || v.includes(ans) || v === ans), performance.now() - t0);
         i++; T(250, ask, id);
       };
-      if (P.tl) T(20000, () => { if (alive(id) && $("#ok")) { recordTrial(false, 20000, true); i++; ask(); } }, id);
+      if (P.tl) T(20000, () => { if (!done && alive(id)) { done = true; $("#ok").disabled = true; recordTrial(false, 20000, true); i++; ask(); } }, id);
     };
     ask();
   };
@@ -625,12 +1028,18 @@ window.Games = (function () {
     const run = () => {
       if (!alive(id)) return;
       const c = cat[Math.min(part, cat.length - 1)];
+      window.__hsSetAnswer('类别【' + c + '】可答：' + (LEX[c] || []).slice(0, 12).join(' ') + ' 等');
       const need = THRESH[Math.min(TRAIN.level - 1, 9)];
       let left = P.dur || 60; const start = performance.now();
+      const speechOK = typeof window.SpeechRecognition !== "undefined" || typeof window.webkitSpeechRecognition !== "undefined";
       stage(`<div class="playtip">请说出类别【${c}】的词语，达到 ${need} 个即通过${P.dual ? "（请保持节奏，不要停顿太久）" : ""}</div>
-        <input id="w" placeholder="输入一个词，回车确认" style="width:320px;font-size:16px;padding:12px">
+        <div class="row" style="align-items:center;gap:8px">
+          <input id="w" placeholder="说出或输入词语（语音口述或手动输入）" style="width:320px;font-size:16px;padding:12px">
+          ${speechOK ? `<button class="pbtn sm" type="button" id="voice_w" title="患者端手机浏览器推荐：说出类别词语，自动转文字（需允许麦克风）">🎤 语音口述</button>` : ""}
+          <button class="pbtn primary sm" id="ok">确定</button>
+        </div>
         <div class="stim" style="font-size:30px" id="cd"></div><div class="muted" id="cnt">已说 0 个</div>`);
-      setPad( TRAIN.session.name, `　${part + 1}/${cat.length}`);
+      setPad("🎯 " + TRAIN.session.name, `　${part + 1}/${cat.length}`);
       const iv = IV(400, () => {
         left = Math.max(0, Math.round((P.dur || 60) - (performance.now() - start) / 1000));
         if ($("#cd")) $("#cd").textContent = left + "s";
@@ -642,14 +1051,35 @@ window.Games = (function () {
           if (part >= cat.length) finish(); else { got.clear(); run(); }
         }
       }, id);
-      $("#w").onkeydown = e => {
-        if (e.key !== "Enter") return;
+      const submit = () => {
         const v = $("#w").value.trim(); if (!v) return;
         const pool = LEX[c] || [];
         if (pool.some(x => v === x || (x.length > 1 && (v.includes(x) || x.includes(v))))) got.add(v);
         else toast("这个词好像不属于该类别", false);
         $("#w").value = ""; $("#w").focus();
       };
+      $("#ok").onclick = submit;
+      $("#w").onkeydown = e => { if (e.key === "Enter") submit(); };
+      if (speechOK) {
+        const vbtn = $("#voice_w"), vin = $("#w");
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let rec = null;
+        const reset = () => { vbtn.dataset.on = "0"; vbtn.textContent = "🎤 语音口述"; };
+        vbtn.onclick = () => {
+          if (vbtn.dataset.on === "1") { try { rec && rec.stop(); } catch (e) {} reset(); return; }
+          try {
+            rec = new SR(); rec.lang = "zh-CN"; rec.continuous = false; rec.interimResults = false;
+            let said = "";
+            rec.onresult = (e) => {
+              for (let k = e.resultIndex; k < e.results.length; k++) if (e.results[k].isFinal) said += e.results[k][0].transcript;
+              const txt = said.replace(/[，,、。．.\s]+/g, "").trim();
+              if (txt) vin.value = txt;
+            };
+            rec.onerror = reset; rec.onend = reset;
+            rec.start(); vbtn.dataset.on = "1"; vbtn.textContent = "🎤 聆听中…点此结束";
+          } catch (e) { reset(); }
+        };
+      }
     };
     run();
   };
@@ -657,7 +1087,7 @@ window.Games = (function () {
   /* —— LA-03 词图匹配 —— */
   const BANK_L3 = {
     wg: [["🍎", "苹果"], ["🚌", "公交车"], ["⏰", "闹钟"], ["☂️", "雨伞"], ["🔑", "钥匙"], ["🎂", "蛋糕"], ["⚽", "足球"], ["🕯️", "蜡烛"], ["🧢", "帽子"], ["🪥", "牙刷"], ["🎺", "小号"], ["🧊", "冰块"], ["🪟", "窗户"], ["🛁", "浴缸"], ["🧺", "篮子"], ["🪑", "椅子"]],
-    syn: [["开心", "快乐", "难过"], ["立刻", "马上", "缓慢"], ["美丽", "漂亮", "丑陋"], ["安静", "宁静", "喧闹"], ["帮助", "协助", "阻碍"], ["强壮", "结实", "瘦弱"], ["聪明", "机智", "愚笨"], [" famous", "著名", "无名"], ["寒冷", "冰冷", "炎热"], ["危险", "凶险", "安全"], ["高兴", "愉快", "伤心"], ["仔细", "认真", "马虎"]],
+    syn: [["开心", "快乐", "难过"], ["立刻", "马上", "缓慢"], ["美丽", "漂亮", "丑陋"], ["安静", "宁静", "喧闹"], ["帮助", "协助", "阻碍"], ["强壮", "结实", "瘦弱"], ["聪明", "机智", "愚笨"], ["有名", "著名", "无名"], ["寒冷", "冰冷", "炎热"], ["危险", "凶险", "安全"], ["高兴", "愉快", "伤心"], ["仔细", "认真", "马虎"]],
     ant: [["高", "矮"], ["快", "慢"], ["大", "小"], ["白天", "黑夜"], ["热", "冷"], ["多", "少"], ["开", "关"], ["进", "退"], ["厚", "薄"], ["宽", "窄"], ["胖", "瘦"], ["明", "暗"]],
     rel: [["医生", "医院"], ["老师", "学校"], ["司机", "方向盘"], ["农民", "田地"], ["厨师", "厨房"], ["画家", "画笔"], ["法官", "法庭"], ["飞行员", "飞机"], ["渔夫", "渔网"], ["学生", "课本"], ["售票员", "车票"], ["园丁", "花园"]],
     odd: [["香蕉 苹果 萝卜 橘子", "萝卜"], ["铅笔 毛笔 钢笔 扫把", "扫把"], ["白菜 青菜 花菜 拖鞋", "拖鞋"], ["火车 汽车 飞机 楼房", "楼房"], ["红色 绿色 颜色 黄色", "颜色"], ["医生 护士 病人 教师", "教师"], ["米饭 面条 包子 饮料", "饮料"], ["老虎 狮子 蔬菜 大象", "蔬菜"], ["苹果 香蕉 桌子 橘子", "桌子"], ["游泳 跑步 下棋 跳高", "下棋"]],
@@ -670,54 +1100,61 @@ window.Games = (function () {
     const pick = (arr, k) => shuffle(arr).slice(0, k);
     if (type === "wg") items = pick(BANK_L3.wg, Math.min(P.n || 8, 12)).map(([e, w]) => {
       const wrong = shuffle(BANK_L3.wg.map(x => x[1]).filter(x => x !== w)).slice(0, (P.opts || 3) - 1);
-      return { media: e, q: "哪个词和图片相符？", opts: shuffle([w, ...wrong]), a: 0 };
+      return { media: e, q: "哪个词和图片相符？", opts: [w, ...wrong], a: 0 };
     });
-    else if (type === "syn") items = pick(BANK_L3.syn, Math.min(P.n || 8, 10)).map(([w, s]) => {
-      const wrong = shuffle(BANK_L3.syn.flat().concat(BANK_L3.abs.flat()).filter(x => x !== s && x !== w)).slice(0, (P.opts || 3) - 1);
-      return { q: `“${w}”的近义词是？`, opts: shuffle([s, ...wrong]), a: 0 };
+    else if (type === "syn") items = pick(BANK_L3.syn, Math.min(P.n || 8, 10)).map(([w, s, ant]) => {
+      /* 干扰项只用各组反义词：避免抽到其他组的近义词造成多答案，且保持同语义维度可辨析 */
+      const antPool = [...new Set(BANK_L3.syn.map(x => x[2]))].filter(x => x !== ant);
+      const wrong = shuffle([ant, ...shuffle(antPool)]).slice(0, (P.opts || 3) - 1);
+      const op = shuffle([s, ...wrong]); return { q: `“${w}”的近义词是？`, opts: op, a: op.indexOf(s), ans: s };
     });
     else if (type === "ant") items = pick(BANK_L3.ant, Math.min(P.n || 8, 10)).map(([w, s]) => {
       const wrong = shuffle(BANK_L3.ant.flat().filter(x => x !== s && x !== w)).slice(0, (P.opts || 2) - 1);
-      return { q: `“${w}”的反义词是？`, opts: shuffle([s, ...wrong]), a: 0 };
+      const op = shuffle([s, ...wrong]); return { q: `“${w}”的反义词是？`, opts: op, a: op.indexOf(s), ans: s };
     });
     else if (type === "rel") items = pick(BANK_L3.rel, Math.min(P.n || 8, 10)).map(([a, b]) => {
       const wrong = shuffle(BANK_L3.rel.map(x => x[1]).filter(x => x !== b)).slice(0, (P.opts || 3) - 1);
-      return { q: `“${a}”与哪个词的对应关系是“职业—工作场所/工具”？`, opts: shuffle([b, ...wrong]), a: 0 };
+      return { q: `“${a}”与哪个词的对应关系是“职业—工作场所/工具”？`, opts: [b, ...wrong], a: 0 };
     });
     else if (type === "odd") items = pick(BANK_L3.odd, Math.min(P.n || 8, 10)).map(([words, odd]) => {
       const others = words.split(" ").filter(x => x !== odd);
-      return { q: `找出不同类的一个：<b>${words.split(" ").join("　")}</b>`, opts: shuffle([odd, ...others.slice(0, (P.opts || 4) - 1)]), a: 0 };
+      return { q: `找出不同类的一个：<b>${words.split(" ").join("　")}</b>`, opts: [odd, ...others.slice(0, (P.opts || 4) - 1)], a: 0 };
     });
-    else items = pick(BANK_L3.abs, Math.min(P.n || 8, 8)).map(([w, s]) => {
-      const wrong = shuffle(BANK_L3.abs.flat().filter(x => x !== s && x !== w)).slice(0, 2);
-      return { q: `“${w}”最接近的词是？`, opts: shuffle([s, ...wrong]), a: 0 };
+    else items = pick(BANK_L3.abs, Math.min(P.n || 8, 8)).map(([w, s, ant]) => {
+      const antPool = [...new Set(BANK_L3.abs.map(x => x[2]))].filter(x => x !== ant);
+      const wrong = shuffle([ant, ...shuffle(antPool)]).slice(0, 2);
+      const op = shuffle([s, ...wrong]); return { q: `“${w}”最接近的词是？`, opts: op, a: op.indexOf(s), ans: s };
     });
+    const fixA = (q) => { const ans = q.ans != null ? q.ans : q.opts[q.a]; const op = shuffle(q.opts); return Object.assign({}, q, { opts: op, a: Math.max(0, op.indexOf(ans)), ans: ans }); };
     items = items.map(fixA);
     let i = 0;
     const ask = () => {
       if (!alive(id)) return;
       if (i >= items.length) return finish();
       const q = items[i];
+      window.__hsSetAnswer(String(q.opts[q.a]));
       stage(`${q.media ? `<div class="stim" style="font-size:76px">${q.media}</div>` : ""}
         <div class="playtip" style="font-size:16px">${q.q}</div>
         <div class="row" style="justify-content:center;flex-wrap:wrap" id="ops"></div>
         <div class="muted" id="fb"></div><div class="muted">${i + 1}/${items.length}${P.tl ? " · 限时" : ""}</div>`);
-      setPad( TRAIN.session.name, `　${i + 1}/${items.length}`);
+      setPad("🎯 " + TRAIN.session.name, `　${i + 1}/${items.length}`);
       const t0 = performance.now();
+      let done = false;
       $("#ops").innerHTML = q.opts.map(o => `<button class="pbtn" data-v="${esc(o)}" style="min-width:120px">${esc(o)}</button>`).join("");
       $("#ops").querySelectorAll("[data-v]").forEach(btn => btn.onclick = () => {
+        if (done) return; done = true;
         recordTrial(btn.dataset.v === q.opts[q.a], performance.now() - t0);
         $("#fb").textContent = btn.dataset.v === q.opts[q.a] ? "✓ 答对了" : "✗ 正确答案：" + q.opts[q.a];
         $("#fb").style.color = btn.dataset.v === q.opts[q.a] ? "#15803d" : "#dc2626";
         $("#ops").querySelectorAll("button").forEach(x => x.disabled = true);
         T(850, () => { i++; ask(); }, id);
       });
-      if (P.tl) T(P.tl * 1000, () => { if (alive(id) && $("#ops") && !$("#ops").querySelector("button").disabled) { recordTrial(false, P.tl * 1000, true); i++; ask(); } }, id);
+      if (P.tl) T(P.tl * 1000, () => { if (!done && alive(id)) { done = true; $("#ops").querySelectorAll("button").forEach(x => x.disabled = true); recordTrial(false, P.tl * 1000, true); i++; ask(); } }, id);
     };
     ask();
   };
 
-  /* —— LA-04 听指令行动 —— */
+  /* —— LA-04 听令行动 —— */
   E["LA-04"] = (P) => {
     const id = seq;
     const OBJ = ["🍌", "🍎", "🧺", "⏰", "📖", "🪑", "🥕", "🔑"];
@@ -738,20 +1175,21 @@ window.Games = (function () {
         text = "请依次点击：" + seqObjs.join(" → ");
         rightSeq = seqObjs;
       }
+      window.__hsSetAnswer('依次点击：' + rightSeq.join(' '));
       stage(`<div class="playtip">听语音指令后按顺序点击物品（可点🔊重听）</div>
         <button class="pbtn sm" id="rp">🔊 重听指令</button>
         <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-width:420px" id="objs"></div>
         <div class="muted" id="pr">第 ${i + 1}/${items} 题 · 已点 0/${rightSeq.length}</div><div class="muted" id="fb"></div>`);
-      setPad( TRAIN.session.name, `　${i + 1}/${items}`);
+      setPad("🎯 " + TRAIN.session.name, `　${i + 1}/${items}`);
       const say = () => speak(text);
       $("#objs").innerHTML = shuffle(objs).map(o => `<button class="pbtn" style="font-size:34px" data-o="${o}">${o}</button>`).join("");
-      let idx = 0; const t0 = performance.now();
+      let idx = 0, done = false; const t0 = performance.now();
       $("#objs").querySelectorAll("[data-o]").forEach(btn => btn.onclick = () => {
-        if (!alive(id) || btn.disabled) return;
+        if (!alive(id) || btn.disabled || done) return;
         if (btn.dataset.o === rightSeq[idx]) {
           idx++; btn.disabled = true; btn.style.opacity = .3;
           $("#pr").textContent = `第 ${i + 1}/${items} 题 · 已点 ${idx}/${rightSeq.length}`;
-          if (idx >= rightSeq.length) { recordTrial(true, performance.now() - t0); i++; T(500, ask, id); }
+          if (idx >= rightSeq.length) { done = true; recordTrial(true, performance.now() - t0); i++; T(500, ask, id); }
         } else { recordTrial(false, performance.now() - t0); $("#fb").textContent = "顺序不对，请重新按指令来"; $("#fb").style.color = "#dc2626"; }
       });
       $("#rp").onclick = say; say();
@@ -793,16 +1231,19 @@ window.Games = (function () {
       if (!alive(id)) return;
       if (i >= n) return finish();
       const q = gen();
+      window.__hsSetAnswer(String(q.opts[q.a]));
       stage(`${q.svg}<div class="playtip" style="font-size:16px">${q.q}</div>
         <div class="row" style="justify-content:center" id="ops"></div><div class="muted">${i + 1}/${n}</div>`);
-      setPad( TRAIN.session.name, `　${i + 1}/${n}`);
+      setPad("🎯 " + TRAIN.session.name, `　${i + 1}/${n}`);
       const t0 = performance.now();
+      let done = false;
       $("#ops").innerHTML = shuffle(q.opts.map((o, oi) => ({ o, oi }))).map(x => `<button class="pbtn" data-oi="${x.oi}">${esc(x.o)}</button>`).join("");
       $("#ops").querySelectorAll("[data-oi]").forEach(btn => btn.onclick = () => {
+        if (done) return; done = true;
         recordTrial(+btn.dataset.oi === q.a, performance.now() - t0);
         T(350, () => { i++; ask(); }, id);
       });
-      if (P.tl) T(P.tl * 1000, () => { if (alive(id) && $("#ops") && $("#ops").children.length) { recordTrial(false, P.tl * 1000, true); i++; ask(); } }, id);
+      if (P.tl) T(P.tl * 1000, () => { if (!done && alive(id)) { done = true; $("#ops").querySelectorAll("button").forEach(x => x.disabled = true); recordTrial(false, P.tl * 1000, true); i++; ask(); } }, id);
     };
     ask();
   };
@@ -840,22 +1281,56 @@ window.Games = (function () {
       }
       const base = [[1, 1, 0], [0, 1, 1], [0, 1, 0]];
       const rot = (g) => g[0].map((_, x) => g.map(r => r[x]).reverse());
+      const mirror = (g) => g.map(r => r.slice().reverse());
+      const key = (g) => {
+        let a = g; const ks = [];
+        for (let k = 0; k < 4; k++) { ks.push(a.flat().join("")); a = rot(a); }
+        return ks.sort()[0];
+      };
       const variants = [base, rot(base), rot(rot(base)), rot(rot(rot(base)))];
       const target = rnd(variants);
-      const answer = rnd(variants);
-      const opts = shuffle(variants);
-      return { q: "哪个积木组合与目标剪影一致（可旋转）？", svg: `<div style="display:flex;gap:24px;align-items:center;justify-content:center">${silSVG(target, "#94a3b8")}<b class="muted">→</b>${silSVG(answer, "#2563eb")}</div>`, opts: opts.map((_, k) => String(k + 1)), a: opts.indexOf(answer), optRender: opts.map(v => silSVG(v, "#2563eb")) };
+      const tk = key(target);
+      const rotated = variants.filter(v => v.flat().join("") !== target.flat().join(""));
+      const answer = rnd(rotated.length ? rotated : variants);
+      const distractPool = [
+        mirror(base),
+        [[1, 1, 1], [0, 1, 0], [0, 1, 0]],
+        [[1, 1, 1], [1, 0, 0], [1, 0, 0]],
+        [[1, 1, 1], [1, 0, 1], [0, 0, 0]],
+        [[1, 0, 1], [1, 1, 1], [0, 0, 0]],
+        [[1, 1, 0], [1, 0, 1], [0, 1, 0]],
+        [[1, 0, 1], [0, 1, 0], [1, 0, 1]],
+        [[1, 1, 0], [1, 1, 0], [0, 1, 0]],
+        [[1, 1, 0], [0, 1, 1], [1, 0, 0]]
+      ].filter(g => key(g) !== tk);
+      const used = new Set([tk]);
+      const picks = [];
+      shuffle(distractPool).forEach(g => {
+        const kk = key(g);
+        if (picks.length < 3 && !used.has(kk)) { used.add(kk); picks.push(g); }
+      });
+      const opts = shuffle([answer, ...picks.slice(0, 3)]);
+      return {
+        q: "哪个积木组合与目标剪影一致？（可旋转，不能镜像）",
+        svg: `<div style="text-align:center"><div class="muted" style="margin-bottom:8px">目标剪影</div>${silSVG(target, "#94a3b8")}</div>`,
+        opts: opts.map((_, k) => String(k + 1)),
+        a: opts.findIndex(v => key(v) === tk),
+        optRender: opts.map(v => silSVG(v, "#2563eb"))
+      };
     };
     const ask = () => {
       if (!alive(id)) return;
       if (i >= n) return finish();
       const q = gen();
+      window.__hsSetAnswer(String(q.opts[q.a]));
       stage(`${q.svg}<div class="playtip" style="font-size:15px">${q.q}</div>
         <div class="row" style="justify-content:center;flex-wrap:wrap" id="ops"></div><div class="muted">${i + 1}/${n}</div>`);
-      setPad( TRAIN.session.name, `　${i + 1}/${n}`);
+      setPad("🎯 " + TRAIN.session.name, `　${i + 1}/${n}`);
       const t0 = performance.now();
+      let done = false;
       $("#ops").innerHTML = q.opts.map((o, k) => q.optRender ? `<button class="pbtn" data-oi="${k}" style="padding:6px">${q.optRender[k]}</button>` : `<button class="pbtn" data-oi="${k}" style="min-width:80px">${o}</button>`).join("");
       $("#ops").querySelectorAll("[data-oi]").forEach(btn => btn.onclick = () => {
+        if (done) return; done = true;
         recordTrial(+btn.dataset.oi === q.a, performance.now() - t0);
         T(400, () => { i++; ask(); }, id);
       });
@@ -868,30 +1343,41 @@ window.Games = (function () {
     const id = seq;
     const n = P.type === "route" ? 2 : (P.n || 8); let i = 0;
     const genRot = () => {
-      const shape = `<polygon points="60,10 88,32 78,68 42,68 32,32" fill="#dbeafe" stroke="#2563eb" stroke-width="3"/><circle cx="60" cy="30" r="7" fill="#dc2626"/>`;
+      const shape = `<polygon points="60,10 88,32 78,68 42,68 32,32" fill="#dbeafe" stroke="#2563eb" stroke-width="3"/><circle cx="42" cy="34" r="8" fill="#dc2626"/><rect x="66" y="52" width="12" height="12" fill="#16a34a"/>`;
       const mirror = Math.random() < (P.type === "mirror" ? 0.6 : 0.3);
       const deg = P.ang || 90;
       const probe = `<g transform="translate(120,0) ${mirror ? "scale(-1,1) translate(-120,0)" : ""} rotate(${deg} 60 44)">${shape}</g>`;
-      return { q: mirror ? "右边是左边的镜像吗？" : `右边是左边图形旋转${deg}°后的样子吗？`, svg: `<svg viewBox="0 0 240 90" style="height:120px">${shape}${probe}</svg>`, opts: ["相同", "镜像"], a: mirror ? 1 : 0 };
+      return { q: "右边图形与左边相比，是旋转后的相同图形，还是镜像图形？", svg: `<svg viewBox="0 0 240 90" style="height:120px">${shape}${probe}</svg>`, opts: ["相同", "镜像"], a: mirror ? 1 : 0 };
     };
     const genRoute = (cb) => {
       const dirs = ["⬆️", "➡️", "⬇️", "⬅️"];
       const seg = P.seg || 3;
       const path = Array.from({ length: seg }, () => rnd(dirs));
+      /* 顺序记录框：记忆阶段显示步数，复现阶段每点一次方向按钮按序填入，仅供核对选择，不额外计分 */
+      const slotHTML = () => `<div class="row" style="justify-content:center;gap:6px;margin-top:14px" id="pslots">${path.map((_, k) => `<span data-slot="${k}" style="display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;border:2px dashed #cbd5e1;border-radius:10px;background:#f8fafc;font-size:22px;color:#94a3b8">·</span>`).join("")}</div>`;
+      window.__hsSetAnswer('路线：' + path.join(''));
       stage(`<div class="playtip">记住箭头路线（${path.length} 步，5秒后隐藏）</div>
-        <div style="font-size:40px;letter-spacing:8px" id="pth">${path.join("")}</div>`);
-      setPad( TRAIN.session.name, "　路线记忆");
+        <div style="font-size:40px;letter-spacing:8px" id="pth">${path.join("")}</div>${slotHTML()}`);
+      setPad("🎯 " + TRAIN.session.name, "　路线记忆");
       T(5000, () => {
         if (!alive(id)) return;
-        stage(`<div class="playtip">按顺序复现刚才的路线</div><div class="row" style="justify-content:center" id="ps"></div>
+        stage(`<div class="playtip">按顺序复现刚才的路线</div><div class="row" style="justify-content:center" id="ps"></div>${slotHTML()}
           <div class="muted" id="pr">0/${path.length}</div>`);
         $("#ps").innerHTML = dirs.map(d => `<button class="pbtn" data-d="${d}" style="font-size:26px">${d}</button>`).join("");
-        let idx = 0; const t0 = performance.now();
+        let idx = 0, done = false; const t0 = performance.now();
         $("#ps").querySelectorAll("[data-d]").forEach(btn => btn.onclick = () => {
+          if (done) return;
           recordTrial(btn.dataset.d === path[idx], performance.now() - t0);
+          const slot = $("#pslots").querySelector(`[data-slot="${idx}"]`);
+          if (slot) {
+            slot.textContent = btn.dataset.d;
+            slot.style.border = "2px solid #0e9f8a";
+            slot.style.background = "#ecfdf5";
+            slot.style.color = "#0f766e";
+          }
           idx++;
           $("#pr").textContent = `${idx}/${path.length}`;
-          if (idx >= path.length) cb();
+          if (idx >= path.length) { done = true; cb(); }
         });
       }, id);
     };
@@ -900,16 +1386,19 @@ window.Games = (function () {
       if (i >= n) return finish();
       if (P.type === "route" || (P.type === "mix" && i % 3 === 2)) return genRoute(() => { i++; ask(); });
       const q = genRot();
+      window.__hsSetAnswer(String(q.opts[q.a]));
       stage(`${q.svg}<div class="playtip" style="font-size:16px">${q.q}</div>
         <div class="row" style="justify-content:center" id="ops"></div><div class="muted">${i + 1}/${n}</div>`);
-      setPad( TRAIN.session.name, `　${i + 1}/${n}`);
+      setPad("🎯 " + TRAIN.session.name, `　${i + 1}/${n}`);
       const t0 = performance.now();
+      let done = false;
       $("#ops").innerHTML = q.opts.map(o => `<button class="pbtn" data-v="${o}" style="min-width:110px">${o}</button>`).join("");
       $("#ops").querySelectorAll("[data-v]").forEach(btn => btn.onclick = () => {
+        if (done) return; done = true;
         recordTrial(btn.dataset.v === q.opts[q.a], performance.now() - t0);
         T(350, () => { i++; ask(); }, id);
       });
-      if (P.tl) T(P.tl * 1000, () => { if (alive(id) && $("#ops") && $("#ops").children.length) { recordTrial(false, P.tl * 1000, true); i++; ask(); } }, id);
+      if (P.tl) T(P.tl * 1000, () => { if (!done && alive(id)) { done = true; $("#ops").querySelectorAll("button").forEach(x => x.disabled = true); recordTrial(false, P.tl * 1000, true); i++; ask(); } }, id);
     };
     ask();
   };
@@ -939,13 +1428,18 @@ window.Games = (function () {
       });
       return s;
     };
+    window.__hsSetAnswer('按浅色底稿描摹（要素覆盖≥70%即通过）');
     stage(`<div class="playtip">照着浅色底稿临摹（要素覆盖≥70%判定通过，医生可复核）</div>
       <canvas class="board" id="cv" height="300"></canvas>
       <div class="row" style="justify-content:center;margin-top:8px">
         <button class="pbtn sm" id="undo">↩ 撤销</button><button class="pbtn sm" id="clr">🗑 清除</button>
         <button class="pbtn primary" id="fin2">完成本关</button></div><div class="muted" id="hintbox"></div>`);
-    setPad( TRAIN.session.name, `　第 ${TRAIN.level} 关`);
-    const cv = $("#cv"); cv.width = Math.min($("#padbox").clientWidth - 90, 420); cv.height = 240;
+    setPad("🎯 " + TRAIN.session.name, `　第 ${TRAIN.level} 关`);
+    const cv = $("#cv");
+    /* 画布宽度取宿主容器：#padbox 是离线演示页的容器，患者端只有 #pbody —— 兜底取它，避免 clientWidth 为空 */
+    const box = $("#padbox") || document.getElementById("pbody") || document.body;
+    cv.width = Math.max(220, Math.min((box.clientWidth || 360) - 90, 420));
+    cv.height = 240;
     const ctx = cv.getContext("2d");
     const bg = new Image();
     bg.onload = () => ctx.drawImage(bg, 0, 0, cv.width, cv.height);
@@ -978,7 +1472,7 @@ window.Games = (function () {
         else for (let k = 0; k < p.length; k += Math.max(1, Math.floor(p.length / 10))) { pts++; if (inkAt(p[k][0], p[k][1])) hit++; }
       });
       const cov = pts ? hit / pts : 0;
-      recordTrial(cov >= 0.7, Date.now() - TRAIN.startAt);
+      recordTrial(cov >= 0.7, 0); /* 临摹以要素覆盖率判定，反应时不适用 */
       toast(`要素覆盖 ${Math.round(cov * 100)}%`, cov >= 0.7);
       finish();
     };
@@ -1017,6 +1511,7 @@ window.Games = (function () {
       if (!alive(id)) return;
       if (i >= n) return finish();
       const emo = rnd(ks);
+      window.__hsSetAnswer('情绪：' + emo);
       const intensity = P.strong ? 1.2 : 0.6;
       const face = faceSVG(emo, P.mix && i % 4 === 3 ? 0.45 : intensity);
       const wrong = shuffle(ks.filter(k => k !== emo)).slice(0, Math.max(1, ks.length - 1));
@@ -1024,14 +1519,16 @@ window.Games = (function () {
       stage(`${face}${P.ctx ? `<div class="muted">情境：${esc(rnd(["看到生日蛋糕", "玩具被弄坏了", "被大声吼了", "听到巨响", "收到意外礼物", "闻到臭味"]))}</div>` : ""}
         <div class="playtip" style="font-size:16px">图中是什么情绪？</div>
         <div class="row" style="justify-content:center" id="ops"></div><div class="muted">${i + 1}/${n}</div>`);
-      setPad( TRAIN.session.name, `　${i + 1}/${n}`);
+      setPad("🎯 " + TRAIN.session.name, `　${i + 1}/${n}`);
       const t0 = performance.now();
+      let done = false;
       $("#ops").innerHTML = opts.map(o => `<button class="pbtn" data-v="${o}" style="min-width:96px">${o}</button>`).join("");
       $("#ops").querySelectorAll("[data-v]").forEach(btn => btn.onclick = () => {
+        if (done) return; done = true;
         recordTrial(btn.dataset.v === emo, performance.now() - t0);
         T(350, () => { i++; ask(); }, id);
       });
-      if (P.tl) T(P.tl * 1000, () => { if (alive(id) && $("#ops") && $("#ops").children.length) { recordTrial(false, P.tl * 1000, true); i++; ask(); } }, id);
+      if (P.tl) T(P.tl * 1000, () => { if (!done && alive(id)) { done = true; $("#ops").querySelectorAll("button").forEach(x => x.disabled = true); recordTrial(false, P.tl * 1000, true); i++; ask(); } }, id);
     };
     ask();
   };
@@ -1047,15 +1544,17 @@ window.Games = (function () {
       if (!alive(id)) return;
       if (i >= pool.length) return finish();
       const q = pool[i];
-      stage(`${q.svg || ""}<div class="playtip" style="font-size:15.5px;line-height:1.9">${esc(q.q)}</div>
+      const qn = Array.isArray(q) ? { q: q[0], opts: q[1], a: q[2] } : q;
+      window.__hsSetAnswer(String(qn.opts[qn.a]));
+      stage(`${qn.svg || ""}<div class="playtip" style="font-size:15.5px;line-height:1.9">${esc(qn.q)}</div>
         <div class="row" style="justify-content:center;flex-wrap:wrap" id="ops"></div>
         <div class="muted" id="fb"></div><div class="muted">${i + 1}/${pool.length}</div>`);
-      setPad( TRAIN.session.name, `　${i + 1}/${pool.length}`);
+      setPad("🎯 " + TRAIN.session.name, `　${i + 1}/${pool.length}`);
       const t0 = performance.now();
-      $("#ops").innerHTML = q.opts.map((o, oi) => `<button class="pbtn" data-oi="${oi}" style="min-width:130px;max-width:330px">${esc(o)}</button>`).join("");
+      $("#ops").innerHTML = qn.opts.map((o, oi) => `<button class="pbtn" data-oi="${oi}" style="min-width:130px;max-width:330px">${esc(o)}</button>`).join("");
       $("#ops").querySelectorAll("[data-oi]").forEach(btn => btn.onclick = () => {
-        recordTrial(+btn.dataset.oi === q.a, performance.now() - t0);
-        $("#fb").textContent = +btn.dataset.oi === q.a ? "✓ 答对了" : "✗ 再想想";
+        recordTrial(+btn.dataset.oi === qn.a, performance.now() - t0);
+        $("#fb").textContent = +btn.dataset.oi === qn.a ? "✓ 答对了" : "✗ 再想想";
         $("#fb").style.color = +btn.dataset.oi === q.a ? "#15803d" : "#dc2626";
         $("#ops").querySelectorAll("button").forEach(x => x.disabled = true);
         T(700, () => { i++; ask(); }, id);
@@ -1099,13 +1598,14 @@ window.Games = (function () {
     hintLevel = 0;
     const eng = E[T.program];
     if (!eng) { toast("该方案引擎即将上线", false); return; }
-    stage(`<div style="font-size:40px">${(typeof ICONS !== "undefined" && ICONS[T.program]) || (window.hsIcon ? hsIcon(T.program) : "")}</div>
+    stage(`<div style="font-size:40px">${ICONS[T.program] || "🎯"}</div>
       <div style="font-size:21px;font-weight:800">${T.session.name} · 第 ${T.level} 关</div>
       <div style="font-size:14.5px;color:#475569;text-align:center;max-width:460px;line-height:1.9">${GOAL[T.program] || esc(T.session.desc)}</div>
       <div class="muted">${T.session.locked ? "难度已由医生固定" : "根据表现自动升降关"} · 正确率≥80%且达标通过</div>
       <button class="pbtn primary xl" id="go" style="max-width:320px">开始训练</button>`);
-    setPad(T.session.name, `　第 ${T.level} 关`);
-    $("#go").onclick = () => { TRAIN.startAt = Date.now(); eng(P); };
+    setPad("🎯 " + T.session.name, `　第 ${T.level} 关`);
+    $("#go").onclick = () => { TRAIN.startAt = Date.now(); TRAIN.started = true; eng(P); };
   }
-  return { run, stop: () => { seq++; } };
+  return { run, pause, resume, stop };
 })();
+
